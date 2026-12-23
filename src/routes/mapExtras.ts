@@ -15,10 +15,10 @@ const run=(fn:(req:Request,res:Response)=>Promise<void>)=>(req:Request,res:Respo
 const mapId=(r:Request)=>integer(Number(r.params.id),"Mappa");
 async function lockMap(conn:Connection,id:number){
   await lockConfig(conn);
-  const [rows]=await conn.execute<RowDataPacket[]>("SELECT status,grid_cols AS cols,grid_rows AS rows FROM maps WHERE id=? FOR UPDATE",[id]);
+  const [rows]=await conn.execute<RowDataPacket[]>("SELECT status,grid_cols AS cols,grid_rows AS gridRows FROM maps WHERE id=? FOR UPDATE",[id]);
   if(!rows.length)throw new HttpError(404,"Mappa non trovata.");
   if(rows[0].status==="CLOSED")throw new HttpError(409,"La mappa è chiusa.");
-  return {cols:Number(rows[0].cols),rows:Number(rows[0].rows)};
+  return {cols:Number(rows[0].cols),rows:Number(rows[0].gridRows)};
 }
 async function assertRevision(conn:Connection,id:number,grid:{cols:number;rows:number},value:unknown){
   const bags=await readBags(conn,id);

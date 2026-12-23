@@ -34,9 +34,9 @@ export function revision(bags:Bag[],grid:Grid=DEFAULT_GRID) {
   return createHash("sha256").update(JSON.stringify([grid,bags.map(b=>[b.id,b.code,b.description,b.eerCode,b.color,b.positionX,b.positionY,b.positionZ,b.weightKg,b.sizeClass,b.packagingDate,b.notes])])).digest("hex");
 }
 export async function readState(conn:Connection,mapId:number) {
-  const [maps]=await conn.query<RowDataPacket[]>("SELECT id,status,grid_cols AS cols,grid_rows AS rows,created_at AS createdAt FROM maps WHERE id=?",[mapId]);
+  const [maps]=await conn.query<RowDataPacket[]>("SELECT id,status,grid_cols AS cols,grid_rows AS gridRows,created_at AS createdAt FROM maps WHERE id=?",[mapId]);
   if(!maps.length)return null;
-  const grid={cols:Number(maps[0].cols),rows:Number(maps[0].rows)};
+  const grid={cols:Number(maps[0].cols),rows:Number(maps[0].gridRows)};
   const {catalog,rules}=await readConfig(conn);
   const bags=await readBags(conn,mapId);
   const colors=new Map(catalog.map(c=>[c.code.toUpperCase(),c.color]));

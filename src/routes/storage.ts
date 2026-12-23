@@ -83,7 +83,7 @@ configRouter.get("/rules/:id/history",route(async(req,res)=>{
 configRouter.get("/audit",route(async(_req,res)=>{
   res.json(await transaction(async conn=>{
     const {catalog,rules}=await readConfig(conn);
-    const [maps]=await conn.query<RowDataPacket[]>("SELECT id,name,grid_cols AS cols,grid_rows AS rows FROM maps ORDER BY id");
+    const [maps]=await conn.query<RowDataPacket[]>("SELECT id,name,grid_cols AS cols,grid_rows AS gridRows FROM maps ORDER BY id");
     const [rows]=await conn.query<RowDataPacket[]>("SELECT map_id AS mapId,id,code,description,eer_code AS eerCode,color,position_x AS positionX,position_y AS positionY,position_z AS positionZ FROM map_bags ORDER BY map_id,id");
     const grouped=new Map<number,Bag[]>();
     for(const row of rows) {
@@ -92,7 +92,7 @@ configRouter.get("/audit",route(async(_req,res)=>{
       group.push({...row,id:Number(row.id)} as Bag);
       grouped.set(key,group);
     }
-    return maps.map(m=>({id:Number(m.id),name:m.name,violations:evaluate(grouped.get(Number(m.id))??[],catalog,rules,{cols:Number(m.cols),rows:Number(m.rows)})})).filter(m=>m.violations.length);
+    return maps.map(m=>({id:Number(m.id),name:m.name,violations:evaluate(grouped.get(Number(m.id))??[],catalog,rules,{cols:Number(m.cols),rows:Number(m.gridRows)})})).filter(m=>m.violations.length);
   }));
 }));
 
@@ -109,9 +109,9 @@ mapStorageRouter.post("/:id/storage",(req,res,next)=>requirePermission(req.body?
   const state=await transaction(async conn=>{
     // Same lock order for config changes and placements, preventing rule/placement races.
     await lockConfig(conn);
-    const [maps]=await conn.query<RowDataPacket[]>("SELECT id,status,grid_cols AS cols,grid_rows AS rows FROM maps WHERE id=? FOR UPDATE",[mapId]);
+    const [maps]=await conn.query<RowDataPacket[]>("SELECT id,status,grid_cols AS cols,grid_rows AS gridRows FROM maps WHERE id=? FOR UPDATE",[mapId]);
     if(!maps.length)throw new HttpError(404,"Mappa non trovata.");
-    const grid={cols:Number(maps[0].cols),rows:Number(maps[0].rows)};
+    const grid={cols:Number(maps[0].cols),rows:Number(maps[0].gridRows)};
     if(maps[0].status==="CLOSED")throw new HttpError(409,"La mappa è chiusa.");
     const {catalog,rules}=await readConfig(conn);
     const before=await readBags(conn,mapId);
