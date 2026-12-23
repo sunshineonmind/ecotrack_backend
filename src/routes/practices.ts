@@ -1,5 +1,8 @@
 import { Router } from "express";
 import { db } from "../config/database";
+import {actor} from "../auth/identity";
+import {transaction} from "../storage/repository";
+import type {RowDataPacket,ResultSetHeader} from "mysql2/promise";
 
 const router = Router();
 
@@ -107,7 +110,6 @@ router.post("/", async (req, res) => {
       wasteCode,
       wasteDescription,
       notes,
-      createdBy,
     } = req.body;
 
     if (!code || !title || !customer) {
@@ -145,8 +147,8 @@ router.post("/", async (req, res) => {
         wasteCode || null,
         wasteDescription || null,
         notes || null,
-        createdBy || null,
-        createdBy || null,
+        actor(res),
+        actor(res),
       ]
     );
 
@@ -192,7 +194,6 @@ router.put("/:id", async (req, res) => {
       wasteCode,
       wasteDescription,
       notes,
-      updatedBy,
     } = req.body;
 
     if (!code || !title || !customer) {
@@ -228,7 +229,7 @@ router.put("/:id", async (req, res) => {
         wasteCode || null,
         wasteDescription || null,
         notes || null,
-        updatedBy || null,
+        actor(res),
         id,
       ]
     );
@@ -267,7 +268,7 @@ router.put("/:id", async (req, res) => {
 router.patch("/:id/status", async (req, res) => {
   try {
     const { id } = req.params;
-    const { status, updatedBy } = req.body;
+    const { status } = req.body;
 
     if (!VALID_STATUSES.includes(status)) {
       res.status(400).json({
@@ -286,7 +287,7 @@ router.patch("/:id/status", async (req, res) => {
       `,
       [
         status,
-        updatedBy || null,
+        actor(res),
         id,
       ]
     );
@@ -321,17 +322,15 @@ router.delete("/:id", async (req, res) => {
   try {
     const { id } = req.params;
 
-    const [result] = await db.execute(
-      `
-      DELETE FROM practices
-      WHERE id = ?
-      `,
-      [id]
-    );
-
-    const deleteResult = result as {
-      affectedRows: number;
-    };
+    const deleteResult=await transaction(async conn=>{
+      const [p]=await conn.execute<RowDataPacket[]>("SELECT id FROM practices WHERE id=? FOR UPDATE",[id]);
+      if(!p.length)return {affectedRows:0};
+      const [maps]=await conn.execute<RowDataPacket[]>("SELECT id FROM maps WHERE practice_id=? LIMIT 1",[id]);
+      const [invoices]=await conn.execute<RowDataPacket[]>("SELECT id FROM invoice_records WHERE practice_id=? LIMIT 1",[id]);
+      if(maps.length||invoices.length)return null;
+      const [r]=await conn.execute<ResultSetHeader>("DELETE FROM practices WHERE id=?",[id]);return r;
+    });
+    if(!deleteResult){res.status(409).json({message:"La pratica ha mappe o fatture collegate: conserva lo storico."});return;}
 
     if (deleteResult.affectedRows === 0) {
       res.status(404).json({

@@ -1,4 +1,4 @@
-import { MAX_LAYER, GRID_COLS, GRID_ROWS, normalizeCode, type RuleInput, type CatalogEntry, type SelectorType, type RuleKind } from "./engine";
+import { MAX_LAYER, GRID_COLS, GRID_ROWS, normalizeCode, type RuleInput, type CatalogEntry, type SelectorType, type RuleKind, type Grid } from "./engine";
 
 export class InputError extends Error {}
 const text = (value:unknown,label:string,max:number,required=true) => {
@@ -14,7 +14,11 @@ export function integer(value:unknown,label:string,min=1,max=Number.MAX_SAFE_INT
 export function parseCatalog(body:any):CatalogEntry {
   const color=text(body?.color,"Colore",7);
   if(!/^#[\da-f]{6}$/i.test(color)) throw new InputError("Colore non valido.");
-  return {code:normalizeCode(text(body?.code,"Codice rifiuto",20)),description:text(body?.description,"Descrizione",255),color,wasteGroup:text(body?.wasteGroup,"Gruppo",100,false)||null};
+  const description=text(body?.description,"Descrizione",255);
+  const hazard=body?.hazard??"UNCLASSIFIED";
+  if(!["UNCLASSIFIED","NON_HAZARDOUS","HAZARDOUS"].includes(hazard))throw new InputError("Pericolosità non valida.");
+  const disposalDays=body?.disposalDays===null||body?.disposalDays===undefined?null:integer(body.disposalDays,"Tempo smaltimento",1,36500);
+  return {code:normalizeCode(text(body?.code,"Codice rifiuto",20)),description,color,wasteGroup:text(body?.wasteGroup,"Gruppo",100,false)||null,name:text(body?.name??description,"Nome",150),hazard,disposalDays};
 }
 export function parseRule(body:any, catalog:CatalogEntry[]):RuleInput {
   const types=["code","group","all"];
@@ -33,8 +37,26 @@ export function parseRule(body:any, catalog:CatalogEntry[]):RuleInput {
   return {name:text(body.name,"Nome",150),description:text(body.description,"Descrizione",1000,false),sourceType,sourceValue:selector(sourceType,body.sourceValue),targetType,targetValue:selector(targetType,body.targetValue),kind,distanceCells:distance,severity:body.severity,active:body.active};
 }
 export function parseBag(body:any) {
-  return {code:text(body?.code,"Codice sacco",100),description:text(body?.description,"Descrizione",500,false),eerCode:normalizeCode(text(body?.eerCode,"Codice rifiuto",20))};
+  const sizeClass=body?.sizeClass??null;
+  if(sizeClass!==null&&!["SMALL","MEDIUM","LARGE"].includes(sizeClass))throw new InputError("Dimensione sacco non valida.");
+  const weightKg=body?.weightKg??null;
+  if(weightKg!==null&&(typeof weightKg!=="number"||!Number.isFinite(weightKg)||weightKg<0||weightKg>999999999||Math.abs(weightKg*1000-Math.round(weightKg*1000))>0.0001))throw new InputError("Peso non valido (kg, massimo 3 decimali).");
+  const packagingDate=body?.packagingDate||null;
+  if(packagingDate!==null&&(typeof packagingDate!=="string"||!/^\d{4}-\d{2}-\d{2}$/.test(packagingDate)||!Number.isFinite(Date.parse(packagingDate))||new Date(packagingDate+"T00:00:00Z").toISOString().slice(0,10)!==packagingDate))throw new InputError("Data confezionamento non valida.");
+  return {code:text(body?.code,"Codice sacco",100),description:text(body?.description,"Descrizione",500,false),eerCode:normalizeCode(text(body?.eerCode,"Codice rifiuto",20)),sizeClass,weightKg,packagingDate,notes:text(body?.notes,"Note",5000,false)||null};
 }
-export function parsePosition(body:any) {
-  return {positionX:integer(body?.positionX,"Colonna",0,GRID_COLS-1),positionY:integer(body?.positionY,"Riga",0,GRID_ROWS-1),positionZ:integer(body?.positionZ,"Strato",1,MAX_LAYER)};
+export function parseGrid(body:any):Grid {return {cols:integer(body?.cols,"Colonne",1,50),rows:integer(body?.rows,"Righe",1,50)};}
+export function parsePosition(body:any,grid:Grid={cols:GRID_COLS,rows:GRID_ROWS}) {
+  return {positionX:integer(body?.positionX,"Colonna",0,grid.cols-1),positionY:integer(body?.positionY,"Riga",0,grid.rows-1),positionZ:integer(body?.positionZ,"Strato",1,MAX_LAYER)};
+}
+
+export function parseImage(value:any){
+  if(!value||typeof value.mime!=="string"||typeof value.base64!=="string"||value.base64.length>2800000||!/^[A-Za-z0-9+/]+={0,2}$/.test(value.base64))throw new InputError("Immagine non valida o troppo grande (massimo 2 MB).");
+  const bytes=Buffer.from(value.base64,"base64"),mime=value.mime;
+  if(bytes.length>2000000||bytes.length<12)throw new InputError("Immagine non valida.");
+  const jpeg=mime==="image/jpeg"&&bytes[0]===255&&bytes[1]===216&&bytes[2]===255;
+  const png=mime==="image/png"&&bytes.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10]));
+  const webp=mime==="image/webp"&&bytes.subarray(0,4).toString()==="RIFF"&&bytes.subarray(8,12).toString()==="WEBP";
+  if(!jpeg&&!png&&!webp)throw new InputError("Sono consentite solo immagini JPEG, PNG o WebP.");
+  return {mime,bytes};
 }

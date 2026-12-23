@@ -4,11 +4,17 @@ export const MAX_LAYER = 100; // technical input bound, not a physical safety li
 export type SelectorType = "code" | "group" | "all";
 export type RuleKind = "same_cell" | "adjacent" | "stack" | "distance" | "group";
 export type Severity = "block" | "warning";
+export type Grid={cols:number;rows:number};
+export const DEFAULT_GRID:Grid={cols:GRID_COLS,rows:GRID_ROWS};
 export interface CatalogEntry {
   code: string;
   description: string;
   color: string;
   wasteGroup: string | null;
+  name?:string;
+  hazard?:string;
+  disposalDays?:number|null;
+  hasImage?:boolean;
 }
 export interface RuleInput {
   name: string;
@@ -32,6 +38,11 @@ export interface Bag {
   positionX: number;
   positionY: number;
   positionZ: number;
+  weightKg?:number|null;
+  sizeClass?:string|null;
+  packagingDate?:string|null;
+  operatorName?:string|null;
+  notes?:string|null;
 }
 export interface Violation {
   key: string;
@@ -46,7 +57,7 @@ export const normalizeCode = normalize;
 const sameCell = (a: Bag, b: Bag) => a.positionX === b.positionX && a.positionY === b.positionY;
 const nearby = (a: Bag, b: Bag) => Math.max(Math.abs(a.positionX-b.positionX), Math.abs(a.positionY-b.positionY)) <= 1;
 const location = (b: Bag) => `(${b.positionX+1}, ${b.positionY+1}, livello ${b.positionZ})`;
-export function evaluate(bags: Bag[], catalog: CatalogEntry[], rules: Rule[]): Violation[] {
+export function evaluate(bags: Bag[], catalog: CatalogEntry[], rules: Rule[], grid:Grid=DEFAULT_GRID): Violation[] {
   const out: Violation[] = [];
   const byCode = new Map(catalog.map(c => [normalize(c.code), c]));
   const cells = new Map<string, Bag[]>();
@@ -54,7 +65,7 @@ export function evaluate(bags: Bag[], catalog: CatalogEntry[], rules: Rule[]): V
     out.push({ key, ruleId, ruleName, severity, bagIds, message });
   for (const b of bags) {
     if (!Number.isInteger(b.positionX) || !Number.isInteger(b.positionY) || !Number.isInteger(b.positionZ) ||
-      b.positionX < 0 || b.positionX >= GRID_COLS || b.positionY < 0 || b.positionY >= GRID_ROWS || b.positionZ < 1 || b.positionZ > MAX_LAYER)
+      b.positionX < 0 || b.positionX >= grid.cols || b.positionY < 0 || b.positionY >= grid.rows || b.positionZ < 1 || b.positionZ > MAX_LAYER)
       add(`bounds:${b.id}`, "Posizione fuori griglia", "block", [b.id], `${b.code}: posizione non rappresentabile.`);
     const key = `${b.positionX}:${b.positionY}`;
     const cell = cells.get(key) ?? [];

@@ -27,6 +27,8 @@ jobs:
           --health-retries=12
     env:
       DB_HOST: 127.0.0.1
+      NODE_ENV: test
+      SESSION_COOKIE_SECURE: "false"
       DB_PORT: 3306
       DB_NAME: travelwaste_ci
       DB_USER: ecotrack_ci
