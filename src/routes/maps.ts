@@ -1,6 +1,7 @@
 import { Router } from "express";
 import { db } from "../config/database";
 import {actor} from "../auth/identity";
+import {AuthInputError,field} from "../auth/validation";
 import {transaction} from "../storage/repository";
 import {parseGrid,parseImage,InputError} from "../storage/validation";
 import type {ResultSetHeader} from "mysql2/promise";
@@ -19,7 +20,7 @@ router.get("/", async (_req, res) => {
         m.practice_id AS practiceId,
         m.name,
         m.location,
-        m.customer,
+        COALESCE(p.customer,m.customer) AS customer,
         m.responsible,
         m.status,
         m.notes,
@@ -47,7 +48,8 @@ router.get("/", async (_req, res) => {
         m.created_at,
         m.updated_at,
         p.code,
-        p.title
+        p.title,
+        p.customer
       ORDER BY m.updated_at DESC
     `);
 
@@ -76,7 +78,7 @@ router.get("/practice/:practiceId", async (req, res) => {
           m.practice_id AS practiceId,
           m.name,
           m.location,
-          m.customer,
+          COALESCE(p.customer,m.customer) AS customer,
           m.responsible,
           m.status,
           m.notes,
@@ -158,7 +160,7 @@ router.get("/:id", async (req, res) => {
           m.practice_id AS practiceId,
           m.name,
           m.location,
-          m.customer,
+          COALESCE(p.customer,m.customer) AS customer,
           m.responsible,
           m.status,
           m.notes,
@@ -344,6 +346,20 @@ router.post("/", async (req, res) => {
       message: "Errore durante la creazione della mappa",
     });
   }
+});
+
+
+// Update only the descriptive fields; the practice/customer and physical layout
+// are governed by their own workflows.
+router.patch("/:id",async(req,res)=>{
+  try{
+    const id=Number(req.params.id);
+    if(!Number.isSafeInteger(id)||id<=0)throw new AuthInputError("Mappa non valida.");
+    const name=field(req.body?.name,"Nome",150),location=field(req.body?.location,"Luogo",255),responsible=field(req.body?.responsible,"Responsabile",255),notes=field(req.body?.notes,"Note",5000,false);
+    const [result]=await db.execute<ResultSetHeader>("UPDATE maps SET name=?,location=?,responsible=?,notes=? WHERE id=? AND status<>'CLOSED'",[name,location,responsible,notes||null,id]);
+    if(!result.affectedRows){res.status(409).json({message:"Mappa non trovata o chiusa."});return;}
+    res.json({ok:true});
+  }catch(error){if(error instanceof AuthInputError){res.status(400).json({message:error.message});return;}console.error("Map metadata update failed",error);res.status(500).json({message:"Modifica mappa non riuscita."});}
 });
 
 export default router;

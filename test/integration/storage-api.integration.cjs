@@ -51,6 +51,12 @@ test("storage API persists rules and stacks, audits existing violations, and rej
     assert.ok(rule);
     const practice=await req("/practices","POST",{code:"CI-"+suffix,title:"Test",customer:"Test"},true,201);
     const map=await req("/maps","POST",{practiceId:practice.id,name:"CI map",location:"CI",responsible:"CI"},true,201);
+    await req("/maps/"+map.id,"PATCH",{name:"CI map updated",location:"CI",responsible:"CI",notes:"Updated"},operatorCookie,403);
+    await req("/maps/"+map.id,"PATCH",{name:"CI map updated",location:"CI",responsible:"CI",notes:"Updated"});
+    await req("/practices/"+practice.id,"PUT",{code:practice.code,title:"Test update",customer:"Customer updated"});
+    assert.equal((await req("/maps/"+map.id)).customer,"Customer updated");
+    assert.equal((await req("/maps/"+map.id)).name,"CI map updated");
+    assert.ok((await req("/maps")).some(m=>m.id===map.id&&m.customer==="Customer updated"));
     const path="/maps/"+map.id+"/storage";
     let state=await req(path);
     const emptyRevision=state.revision;

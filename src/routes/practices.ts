@@ -1,6 +1,7 @@
 import { Router } from "express";
 import { db } from "../config/database";
 import {actor} from "../auth/identity";
+import {AuthInputError,field} from "../auth/validation";
 import {transaction} from "../storage/repository";
 import type {RowDataPacket,ResultSetHeader} from "mysql2/promise";
 
@@ -110,14 +111,10 @@ router.post("/", async (req, res) => {
       wasteCode,
       wasteDescription,
       notes,
-    } = req.body;
-
-    if (!code || !title || !customer) {
-      res.status(400).json({
-        message: "Codice, titolo e cliente sono obbligatori",
-      });
-      return;
-    }
+    } = {code:field(req.body?.code,"Codice",50),title:field(req.body?.title,"Titolo",255),customer:field(req.body?.customer,"Cliente",255),
+      producer:field(req.body?.producer,"Produttore",255,false),transporter:field(req.body?.transporter,"Trasportatore",255,false),
+      disposalCompany:field(req.body?.disposalCompany,"Discarica",255,false),wasteCode:field(req.body?.wasteCode,"Codice rifiuto",100,false),
+      wasteDescription:field(req.body?.wasteDescription,"Descrizione rifiuto",500,false),notes:field(req.body?.notes,"Note",5000,false)};
 
     const [result] = await db.execute(
       `
@@ -164,6 +161,7 @@ router.post("/", async (req, res) => {
       status: "DRAFT",
     });
   } catch (error: any) {
+    if(error instanceof AuthInputError){res.status(400).json({message:error.message});return;}
     console.error("Error creating practice:", error);
 
     if (error?.code === "ER_DUP_ENTRY") {
@@ -194,14 +192,10 @@ router.put("/:id", async (req, res) => {
       wasteCode,
       wasteDescription,
       notes,
-    } = req.body;
-
-    if (!code || !title || !customer) {
-      res.status(400).json({
-        message: "Codice, titolo e cliente sono obbligatori",
-      });
-      return;
-    }
+    } = {code:field(req.body?.code,"Codice",50),title:field(req.body?.title,"Titolo",255),customer:field(req.body?.customer,"Cliente",255),
+      producer:field(req.body?.producer,"Produttore",255,false),transporter:field(req.body?.transporter,"Trasportatore",255,false),
+      disposalCompany:field(req.body?.disposalCompany,"Discarica",255,false),wasteCode:field(req.body?.wasteCode,"Codice rifiuto",100,false),
+      wasteDescription:field(req.body?.wasteDescription,"Descrizione rifiuto",500,false),notes:field(req.body?.notes,"Note",5000,false)};
 
     const [result] = await db.execute(
       `
@@ -249,6 +243,7 @@ router.put("/:id", async (req, res) => {
       message: "Pratica aggiornata correttamente",
     });
   } catch (error: any) {
+    if(error instanceof AuthInputError){res.status(400).json({message:error.message});return;}
     console.error("Error updating practice:", error);
 
     if (error?.code === "ER_DUP_ENTRY") {
