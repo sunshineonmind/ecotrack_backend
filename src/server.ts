@@ -4,6 +4,7 @@ import dotenv from "dotenv";
 import { db } from "./config/database";
 import mapsRouter from "./routes/maps";
 import practicesRouter from "./routes/practices";
+import storageRouter, { mapStorageRouter } from "./routes/storage";
 
 dotenv.config();
 
@@ -20,7 +21,9 @@ app.use(
 app.use(express.json());
 
 // Maps API
+app.use("/api/maps", mapStorageRouter);
 app.use("/api/maps", mapsRouter);
+app.use("/api/storage", storageRouter);
 
 // Practices API
 app.use("/api/practices", practicesRouter);

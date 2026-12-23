@@ -4,6 +4,7 @@ import path from "path";
 import { db } from "../config/database";
 
 async function runMigration() {
+  const connection = await db.getConnection();
   try {
     const migrationsDirectory = path.resolve(
       process.cwd(),
@@ -38,7 +39,7 @@ async function runMigration() {
         .filter(Boolean);
 
       for (const statement of statements) {
-        await db.query(statement);
+        await connection.query(statement);
       }
 
       console.log(`Migration completed: ${file}`);
@@ -51,8 +52,13 @@ async function runMigration() {
     console.error("Migration failed:", error);
     process.exitCode = 1;
   } finally {
+    connection.release();
     await db.end();
   }
 }
 
-runMigration();
+runMigration().catch(async (error) => {
+  console.error("Migration connection failed:", error);
+  process.exitCode = 1;
+  await db.end();
+});
