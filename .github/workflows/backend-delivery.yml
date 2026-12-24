@@ -111,8 +111,8 @@ jobs:
     if: >-
       github.ref == 'refs/heads/main' &&
       ((github.event_name == 'push' &&
-        github.event.before == '3ad4a7f223ef046e63fb841adaff1e51a57f1358' &&
-        startsWith(github.event.head_commit.message, 'Retry first controlled TravelWaste deploy - scoped runtime read')) ||
+        github.event.before == '8a9bb641d3e3d280bfde0bce48f3e3d26288b5c0' &&
+        startsWith(github.event.head_commit.message, 'Retry first controlled TravelWaste deploy - scoped runtime write')) ||
        (github.event_name == 'workflow_dispatch' &&
         vars.AWS_BACKEND_RELEASE_ENABLED == 'true' &&
         inputs.operation == 'deploy'))

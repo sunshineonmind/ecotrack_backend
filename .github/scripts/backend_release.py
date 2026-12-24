@@ -21,11 +21,11 @@ ENVIRONMENT = "TravelWaste-prod"
 ENVIRONMENT_ID = "e-txg8dvx6mf"
 HEALTH_ORIGIN = "https://d1twz79fzyu4lb.cloudfront.net"
 PREFIX = "travelwaste-backend/releases/"
-RUNTIME_READ_PREFIX = f"resources/environments/{ENVIRONMENT_ID}/_runtime/_embedded_extensions/{APPLICATION}/"
+RUNTIME_PREFIX = f"resources/environments/{ENVIRONMENT_ID}/_runtime/_embedded_extensions/{APPLICATION}/"
 ROLE_PATTERN = r"arn:aws:iam::([0-9]{12}):role/TravelWaste-GitHub-Backend"
 VERSION_PATTERN = r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}"
-FIRST_RELEASE_BASE = "3ad4a7f223ef046e63fb841adaff1e51a57f1358"
-FIRST_RELEASE_TITLE = "Retry first controlled TravelWaste deploy - scoped runtime read"
+FIRST_RELEASE_BASE = "8a9bb641d3e3d280bfde0bce48f3e3d26288b5c0"
+FIRST_RELEASE_TITLE = "Retry first controlled TravelWaste deploy - scoped runtime write"
 FIRST_RELEASE_VERSION = "TravelWaste-version-8"
 
 
@@ -55,8 +55,9 @@ def session_policy(account: str, write: bool) -> dict:
     if write:
         statements.extend([
             {"Effect": "Allow", "Action": ["s3:PutObject", "s3:GetObject"], "Resource": bucket + "/" + PREFIX + "*"},
-            # UpdateEnvironment reads existing Beanstalk embedded extension objects.
-            {"Effect": "Allow", "Action": "s3:GetObject", "Resource": bucket + "/" + RUNTIME_READ_PREFIX + "*"},
+            # UpdateEnvironment needs access to generated embedded extension objects.
+            # Permit only reads/writes for this exact application and environment.
+            {"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject"], "Resource": bucket + "/" + RUNTIME_PREFIX + "*"},
             {"Effect": "Allow", "Action": "elasticbeanstalk:CreateApplicationVersion", "Resource": [base + "application/" + APPLICATION, base + "applicationversion/" + APPLICATION + "/tw-*"]},
             {"Effect": "Allow", "Action": "elasticbeanstalk:UpdateEnvironment", "Resource": base + "environment/" + APPLICATION + "/" + ENVIRONMENT,
              "Condition": {"ArnLike": {"elasticbeanstalk:FromApplicationVersion": base + "applicationversion/" + APPLICATION + "/tw-*"}}},
