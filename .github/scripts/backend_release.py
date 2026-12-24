@@ -54,13 +54,13 @@ def session_policy(account: str, write: bool) -> dict:
     ]
     if write:
         statements.extend([
-            {"Effect": "Allow", "Action": ["s3:PutObject", "s3:GetObject"], "Resource": bucket + "/" + PREFIX + "*"},
+            {"Effect": "Allow", "Action": ["s3:PutObject", "s3:GetObject", "s3:GetObjectAcl"], "Resource": bucket + "/" + PREFIX + "*"},
             # Beanstalk S3 operations documented for customer-owned environment storage.
             # ACL changes are permitted only on this precise embedded extensions prefix.
             {"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "s3:GetObjectAcl", "s3:PutObjectAcl"], "Resource": bucket + "/" + RUNTIME_PREFIX + "*"},
             {"Effect": "Allow", "Action": "s3:ListBucket", "Resource": bucket},
             # UpdateEnvironment explicitly requires GetTemplate on the environment stack.
-            {"Effect": "Allow", "Action": ["cloudformation:GetTemplate", "cloudformation:DescribeStacks", "cloudformation:DescribeStackResources", "cloudformation:DescribeStackEvents", "cloudformation:ListStackResources"],
+            {"Effect": "Allow", "Action": ["cloudformation:GetTemplate", "cloudformation:DescribeStacks", "cloudformation:DescribeStackResources", "cloudformation:DescribeStackResource", "cloudformation:DescribeStackEvents", "cloudformation:ListStackResources"],
              "Resource": f"arn:aws:cloudformation:{REGION}:{account}:stack/awseb-{ENVIRONMENT_ID}-stack/*"},
             {"Effect": "Allow", "Action": "elasticbeanstalk:CreateApplicationVersion", "Resource": [base + "application/" + APPLICATION, base + "applicationversion/" + APPLICATION + "/tw-*"]},
             {"Effect": "Allow", "Action": "elasticbeanstalk:UpdateEnvironment", "Resource": base + "environment/" + APPLICATION + "/" + ENVIRONMENT,

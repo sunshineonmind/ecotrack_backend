@@ -47,9 +47,17 @@ class ReleaseTests(unittest.TestCase):
         writable = {s["Resource"] for s in write if "s3:PutObject" in ([s["Action"]] if isinstance(s["Action"], str) else s["Action"])}
         self.assertEqual(writable, {bucket + "/travelwaste-backend/releases/*", runtime})
 
+    def test_release_source_acl_read_is_limited_to_release_prefix(self):
+        bucket = f"arn:aws:s3:::elasticbeanstalk-eu-south-1-{ACCOUNT}"
+        prefix = bucket + "/travelwaste-backend/releases/*"
+        read = release.session_policy(ACCOUNT, False)["Statement"]
+        write = release.session_policy(ACCOUNT, True)["Statement"]
+        self.assertNotIn("s3:GetObjectAcl", json.dumps(read))
+        self.assertEqual([s for s in write if s["Resource"] == prefix], [{"Effect": "Allow", "Action": ["s3:PutObject", "s3:GetObject", "s3:GetObjectAcl"], "Resource": prefix}])
+
     def test_stack_access_is_release_only_and_read_only(self):
         stack = f"arn:aws:cloudformation:eu-south-1:{ACCOUNT}:stack/awseb-e-txg8dvx6mf-stack/*"
-        expected = ["cloudformation:GetTemplate", "cloudformation:DescribeStacks", "cloudformation:DescribeStackResources", "cloudformation:DescribeStackEvents", "cloudformation:ListStackResources"]
+        expected = ["cloudformation:GetTemplate", "cloudformation:DescribeStacks", "cloudformation:DescribeStackResources", "cloudformation:DescribeStackResource", "cloudformation:DescribeStackEvents", "cloudformation:ListStackResources"]
         read = release.session_policy(ACCOUNT, False)["Statement"]
         write = release.session_policy(ACCOUNT, True)["Statement"]
         self.assertNotIn("cloudformation:", json.dumps(read))
