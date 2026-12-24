@@ -105,17 +105,13 @@ jobs:
 
   deploy:
     needs: [package, preflight]
-    # A single reviewed first release is authorized by the owner (no operational
-    # data). Bind it to the exact previous main SHA and approved merge title.
-    # All later pushes remain disabled, even with both repository flags.
+    # The first controlled update was accepted; its health verification timed out.
+    # Never deploy on a diagnostic push. A subsequent release requires explicit manual approval.
     if: >-
       github.ref == 'refs/heads/main' &&
-      ((github.event_name == 'push' &&
-        github.event.before == 'e2207ab6cfc1b61d8744bfe4eb2ec1992f255527' &&
-        startsWith(github.event.head_commit.message, 'Retry first controlled TravelWaste deploy - scoped stack read')) ||
-       (github.event_name == 'workflow_dispatch' &&
-        vars.AWS_BACKEND_RELEASE_ENABLED == 'true' &&
-        inputs.operation == 'deploy'))
+      github.event_name == 'workflow_dispatch' &&
+      vars.AWS_BACKEND_RELEASE_ENABLED == 'true' &&
+      inputs.operation == 'deploy'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
