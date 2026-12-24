@@ -24,8 +24,8 @@ PREFIX = "travelwaste-backend/releases/"
 RUNTIME_PREFIX = f"resources/environments/{ENVIRONMENT_ID}/_runtime/_embedded_extensions/{APPLICATION}/"
 ROLE_PATTERN = r"arn:aws:iam::([0-9]{12}):role/TravelWaste-GitHub-Backend"
 VERSION_PATTERN = r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}"
-FIRST_RELEASE_BASE = "64ec7160e8e1e5a4bfa9c496a341bda9f0a866de"
-FIRST_RELEASE_TITLE = "Owner-approved controlled TravelWaste deploy from verified degraded state"
+FIRST_RELEASE_BASE = "2ef30774f9273e68fe4eb5f8272c9ef30435b162"
+FIRST_RELEASE_TITLE = "Owner-approved controlled TravelWaste deploy with automatic event diagnostics"
 FIRST_RELEASE_VERSION = "TravelWaste-version-8"
 
 
@@ -50,15 +50,18 @@ def session_policy(account: str, write: bool) -> dict:
     region_check = {"StringEquals": {"aws:RequestedRegion": REGION}}
     statements = [
         {"Effect": "Allow", "Action": ["elasticbeanstalk:DescribeEnvironments", "elasticbeanstalk:DescribeApplicationVersions"], "Resource": "*", "Condition": region_check},
-        {"Effect": "Allow", "Action": "s3:GetBucketLocation", "Resource": bucket},
+        {"Effect": "Allow", "Action": ["s3:GetBucketLocation", "s3:ListBucket"] if write else "s3:GetBucketLocation", "Resource": bucket},
     ]
+    if not write:
+        statements.append({"Effect": "Allow", "Action": "elasticbeanstalk:DescribeEvents", "Resource": [base + "application/" + APPLICATION, base + "environment/" + APPLICATION + "/" + ENVIRONMENT]})
     if write:
         statements.extend([
-            {"Effect": "Allow", "Action": ["s3:PutObject", "s3:GetObject", "s3:GetObjectAcl"], "Resource": bucket + "/" + PREFIX + "*"},
+            {"Effect": "Allow", "Action": ["s3:PutObject", "s3:GetObject"], "Resource": bucket + "/" + PREFIX + "*"},
             # Beanstalk S3 operations documented for customer-owned environment storage.
             # ACL changes are permitted only on this precise embedded extensions prefix.
-            {"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "s3:GetObjectAcl", "s3:PutObjectAcl"], "Resource": bucket + "/" + RUNTIME_PREFIX + "*"},
-            {"Effect": "Allow", "Action": "s3:ListBucket", "Resource": bucket},
+            {"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "s3:PutObjectAcl"], "Resource": bucket + "/" + RUNTIME_PREFIX + "*"},
+            {"Effect": "Allow", "Action": "s3:GetObjectAcl", "Resource": bucket + "/*"},
+            {"Effect": "Allow", "Action": "autoscaling:Describe*", "Resource": "*", "Condition": region_check},
             # UpdateEnvironment explicitly requires GetTemplate on the environment stack.
             {"Effect": "Allow", "Action": ["cloudformation:GetTemplate", "cloudformation:DescribeStacks", "cloudformation:DescribeStackResources", "cloudformation:DescribeStackResource", "cloudformation:DescribeStackEvents", "cloudformation:ListStackResources"],
              "Resource": f"arn:aws:cloudformation:{REGION}:{account}:stack/awseb-{ENVIRONMENT_ID}-stack/*"},
@@ -124,6 +127,30 @@ def check_health_endpoint(path: str) -> None:
 def check_health() -> None:
     for path in ("/api/health", "/api/health/db"):
         check_health_endpoint(path)
+
+
+def verify_event_access() -> None:
+    events = aws("elasticbeanstalk", "describe-events", "--environment-id", ENVIRONMENT_ID, "--max-items", "10").get("Events", [])
+    require(any(isinstance(event, dict) and event.get("EnvironmentName") == ENVIRONMENT for event in events), "No matching environment events returned; verify DescribeEvents access before release.")
+    summary("Read-only Beanstalk event access verified for the target environment.")
+
+
+def report_recent_events() -> None:
+    account = account_from_role()
+    require(aws("sts", "get-caller-identity").get("Account") == account, "AWS account does not match the repository role.")
+    events = aws("elasticbeanstalk", "describe-events", "--environment-id", ENVIRONMENT_ID, "--severity", "WARN", "--max-items", "30").get("Events", [])
+    summary("Recent Beanstalk warnings/errors (timestamps UTC; may include earlier attempts):")
+    count = 0
+    for event in events:
+        if event.get("EnvironmentName") != ENVIRONMENT or event.get("Severity") not in {"WARN", "ERROR", "FATAL"}:
+            continue
+        msg = " ".join(str(event.get("Message", "")).split()).replace(account, "[account]")
+        msg = re.sub(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b", "[redacted-access-key]", msg)
+        msg = re.sub(r"(?i)(X-Amz-(?:Credential|Security-Token|Signature)=)[^&\s]+", r"\1[redacted]", msg)
+        date = " ".join(str(event.get("EventDate", "")).split())[:40]
+        summary(f"{date} | {event['Severity']} | {msg[:1200]}")
+        count += 1
+    summary(f"Read-only event diagnostics complete: {count} matching warnings/errors.")
 
 
 def report_live_target() -> None:
@@ -341,8 +368,12 @@ if __name__ == "__main__":
             write_policy(sys.argv[2])
         elif mode == "verify":
             report_live_target()
+            verify_event_access()
             check_target()
             summary("Read-only verification complete; no AWS resources were changed.")
+        elif mode == "events":
+            report_recent_events()
+            report_live_target()
         elif mode == "deploy":
             deploy(Path(sys.argv[2]))
         else:
