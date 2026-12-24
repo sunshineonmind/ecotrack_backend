@@ -32,6 +32,18 @@ class ReleaseTests(unittest.TestCase):
         self.assertNotIn("AdministratorAccess", json.dumps(data))
         self.assertNotIn("s3:DeleteObject", json.dumps(data))
 
+    def test_runtime_read_is_release_only_and_exactly_scoped(self):
+        bucket = f"arn:aws:s3:::elasticbeanstalk-eu-south-1-{ACCOUNT}"
+        runtime = bucket + "/resources/environments/e-txg8dvx6mf/_runtime/_embedded_extensions/TravelWaste/*"
+        read = release.session_policy(ACCOUNT, False)["Statement"]
+        write = release.session_policy(ACCOUNT, True)["Statement"]
+        self.assertNotIn(runtime, json.dumps(read))
+        self.assertEqual([s for s in write if s["Resource"] == runtime], [{"Effect": "Allow", "Action": "s3:GetObject", "Resource": runtime}])
+        for statement in write:
+            actions = statement["Action"] if isinstance(statement["Action"], list) else [statement["Action"]]
+            if "s3:PutObject" in actions:
+                self.assertEqual(statement["Resource"], bucket + "/travelwaste-backend/releases/*")
+
     def test_wrong_role_is_rejected(self):
         with patch.dict(os.environ, {"ROLE_ARN": "wrong"}, clear=True), self.assertRaises(RuntimeError):
             release.account_from_role()
