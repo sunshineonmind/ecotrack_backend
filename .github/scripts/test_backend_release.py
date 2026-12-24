@@ -21,7 +21,7 @@ class ReleaseTests(unittest.TestCase):
     def test_read_policy_has_no_write(self):
         data = release.session_policy(ACCOUNT, False)
         actions = {action for stmt in data["Statement"] for action in ([stmt["Action"]] if isinstance(stmt["Action"], str) else stmt["Action"])}
-        self.assertEqual(actions, {"elasticbeanstalk:DescribeEnvironments", "elasticbeanstalk:DescribeApplicationVersions", "s3:GetBucketLocation"})
+        self.assertEqual(actions, {"elasticbeanstalk:DescribeEnvironments", "elasticbeanstalk:DescribeApplicationVersions", "elasticbeanstalk:DescribeEvents", "s3:GetBucketLocation"})
 
     def test_release_policy_is_scoped(self):
         data = release.session_policy(ACCOUNT, True)
@@ -39,21 +39,45 @@ class ReleaseTests(unittest.TestCase):
         read = release.session_policy(ACCOUNT, False)["Statement"]
         write = release.session_policy(ACCOUNT, True)["Statement"]
         self.assertNotIn(runtime, json.dumps(read))
-        self.assertEqual([s for s in write if s["Resource"] == runtime], [{"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "s3:GetObjectAcl", "s3:PutObjectAcl"], "Resource": runtime}])
-        self.assertEqual([s for s in write if s["Action"] == "s3:ListBucket"], [{"Effect": "Allow", "Action": "s3:ListBucket", "Resource": bucket}])
+        self.assertEqual([s for s in write if s["Resource"] == runtime], [{"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "s3:PutObjectAcl"], "Resource": runtime}])
+        self.assertEqual([s for s in write if s["Resource"] == bucket], [{"Effect": "Allow", "Action": ["s3:GetBucketLocation", "s3:ListBucket"], "Resource": bucket}])
         self.assertNotIn("s3:ListBucket", json.dumps(read))
         self.assertNotIn("s3:PutObjectAcl", json.dumps(read))
         self.assertNotIn("s3:DeleteObject", json.dumps(write))
         writable = {s["Resource"] for s in write if "s3:PutObject" in ([s["Action"]] if isinstance(s["Action"], str) else s["Action"])}
         self.assertEqual(writable, {bucket + "/travelwaste-backend/releases/*", runtime})
 
-    def test_release_source_acl_read_is_limited_to_release_prefix(self):
+    def test_bucket_acl_read_and_regional_autoscaling_are_exactly_scoped(self):
         bucket = f"arn:aws:s3:::elasticbeanstalk-eu-south-1-{ACCOUNT}"
         prefix = bucket + "/travelwaste-backend/releases/*"
         read = release.session_policy(ACCOUNT, False)["Statement"]
         write = release.session_policy(ACCOUNT, True)["Statement"]
         self.assertNotIn("s3:GetObjectAcl", json.dumps(read))
-        self.assertEqual([s for s in write if s["Resource"] == prefix], [{"Effect": "Allow", "Action": ["s3:PutObject", "s3:GetObject", "s3:GetObjectAcl"], "Resource": prefix}])
+        self.assertNotIn("autoscaling:", json.dumps(read))
+        self.assertEqual([s for s in write if s["Resource"] == bucket + "/*"], [{"Effect": "Allow", "Action": "s3:GetObjectAcl", "Resource": bucket + "/*"}])
+        self.assertEqual([s for s in write if s["Resource"] == prefix], [{"Effect": "Allow", "Action": ["s3:PutObject", "s3:GetObject"], "Resource": prefix}])
+        self.assertEqual([s for s in write if "autoscaling:" in json.dumps(s["Action"])], [{"Effect": "Allow", "Action": "autoscaling:Describe*", "Resource": "*", "Condition": {"StringEquals": {"aws:RequestedRegion": "eu-south-1"}}}])
+
+    def test_events_are_scoped_read_only_and_absent_from_release_session(self):
+        base = f"arn:aws:elasticbeanstalk:eu-south-1:{ACCOUNT}:"
+        read = release.session_policy(ACCOUNT, False)["Statement"]
+        write = release.session_policy(ACCOUNT, True)["Statement"]
+        self.assertEqual([s for s in read if s["Action"] == "elasticbeanstalk:DescribeEvents"], [{"Effect": "Allow", "Action": "elasticbeanstalk:DescribeEvents", "Resource": [base + "application/TravelWaste", base + "environment/TravelWaste/TravelWaste-prod"]}])
+        self.assertNotIn("elasticbeanstalk:DescribeEvents", json.dumps(write))
+
+    def test_event_access_requires_matching_environment(self):
+        with patch.object(release, "aws", return_value={"Events": [{"EnvironmentName": "other"}]}), self.assertRaises(RuntimeError):
+            release.verify_event_access()
+        with patch.object(release, "aws", return_value={"Events": [{"EnvironmentName": release.ENVIRONMENT}]}), patch.object(release, "summary") as summary:
+            release.verify_event_access()
+        summary.assert_any_call("Read-only Beanstalk event access verified for the target environment.")
+
+    def test_event_diagnostics_filter_to_target_and_redact_account(self):
+        events = [{"EnvironmentName": release.ENVIRONMENT, "Severity": "ERROR", "EventDate": "2026-12-24T15:00:00Z", "Message": f"Denied for {ACCOUNT}."}, {"EnvironmentName": "other", "Severity": "ERROR", "Message": "unrelated"}]
+        with patch.dict(os.environ, GATE, clear=True), patch.object(release, "aws", side_effect=[{"Account": ACCOUNT}, {"Events": events}]), patch.object(release, "summary") as summary:
+            release.report_recent_events()
+        summary.assert_any_call("2026-12-24T15:00:00Z | ERROR | Denied for [account].")
+        summary.assert_any_call("Read-only event diagnostics complete: 1 matching warnings/errors.")
 
     def test_stack_access_is_release_only_and_read_only(self):
         stack = f"arn:aws:cloudformation:eu-south-1:{ACCOUNT}:stack/awseb-e-txg8dvx6mf-stack/*"

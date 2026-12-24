@@ -113,8 +113,8 @@ jobs:
       github.ref == 'refs/heads/main' &&
       ((github.event_name == 'push' &&
         github.run_attempt == 1 &&
-        github.event.before == '64ec7160e8e1e5a4bfa9c496a341bda9f0a866de' &&
-        startsWith(github.event.head_commit.message, 'Owner-approved controlled TravelWaste deploy from verified degraded state')) ||
+        github.event.before == '2ef30774f9273e68fe4eb5f8272c9ef30435b162' &&
+        startsWith(github.event.head_commit.message, 'Owner-approved controlled TravelWaste deploy with automatic event diagnostics')) ||
        (github.event_name == 'workflow_dispatch' &&
         vars.AWS_BACKEND_RELEASE_ENABLED == 'true' &&
         inputs.operation == 'deploy'))
@@ -180,3 +180,36 @@ jobs:
           EXPECTED_VERSION: ${{ inputs.expected_version }}
           BACKUP_CONFIRMED: ${{ inputs.backup_confirmed }}
         run: python3 .github/scripts/backend_release.py deploy "$RUNNER_TEMP/tw-release/travelwaste-backend.zip"
+
+  deployment-diagnostics:
+    needs: [deploy]
+    if: always() && needs.deploy.result == 'failure' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Build read-only diagnostic session policy
+        id: policy
+        env:
+          ROLE_ARN: ${{ secrets.AWS_BACKEND_ROLE_ARN }}
+        run: python3 .github/scripts/backend_release.py policy read
+      - name: Obtain temporary read-only OIDC credentials
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ secrets.AWS_BACKEND_ROLE_ARN }}
+          aws-region: eu-south-1
+          role-session-name: tw-backend-diagnostics-${{ github.run_id }}
+          mask-aws-account-id: true
+          output-credentials: false
+          inline-session-policy: ${{ steps.policy.outputs.session_policy }}
+          retry-max-attempts: 3
+      - name: Read current environment and recent Beanstalk errors
+        env:
+          ROLE_ARN: ${{ secrets.AWS_BACKEND_ROLE_ARN }}
+          AWS_PAGER: ''
+        run: python3 .github/scripts/backend_release.py events
