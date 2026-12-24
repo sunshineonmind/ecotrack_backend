@@ -101,17 +101,23 @@ jobs:
         env:
           ROLE_ARN: ${{ secrets.AWS_BACKEND_ROLE_ARN }}
           AWS_PAGER: ''
+          EVENT_BEFORE: ${{ github.event.before }}
+          HEAD_COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
         run: python3 .github/scripts/backend_release.py verify
 
   deploy:
     needs: [package, preflight]
-    # The first controlled update was accepted; its health verification timed out.
-    # Never deploy on a diagnostic push. A subsequent release requires explicit manual approval.
+    # One owner-approved recovery attempt from the observed old version.
+    # All other pushes and retries of this run are blocked.
     if: >-
       github.ref == 'refs/heads/main' &&
-      github.event_name == 'workflow_dispatch' &&
-      vars.AWS_BACKEND_RELEASE_ENABLED == 'true' &&
-      inputs.operation == 'deploy'
+      ((github.event_name == 'push' &&
+        github.run_attempt == 1 &&
+        github.event.before == '64ec7160e8e1e5a4bfa9c496a341bda9f0a866de' &&
+        startsWith(github.event.head_commit.message, 'Owner-approved controlled TravelWaste deploy from verified degraded state')) ||
+       (github.event_name == 'workflow_dispatch' &&
+        vars.AWS_BACKEND_RELEASE_ENABLED == 'true' &&
+        inputs.operation == 'deploy'))
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:

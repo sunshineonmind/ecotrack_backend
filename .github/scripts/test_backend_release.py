@@ -84,11 +84,11 @@ class ReleaseTests(unittest.TestCase):
             with self.subTest(name=name), patch.dict(os.environ, dict(GATE, **{name: "wrong"}), clear=True), self.assertRaises(RuntimeError):
                 release.check_release_gate()
 
-    def test_push_requires_separate_opt_in(self):
+    def test_unrelated_push_always_blocked(self):
         with patch.dict(os.environ, dict(GATE, GITHUB_EVENT_NAME="push"), clear=True), self.assertRaises(RuntimeError):
             release.check_release_gate()
-        with patch.dict(os.environ, dict(GATE, GITHUB_EVENT_NAME="push", AUTO_DEPLOY="true"), clear=True):
-            self.assertEqual(release.check_release_gate(), SHA)
+        with patch.dict(os.environ, dict(GATE, GITHUB_EVENT_NAME="push", AUTO_DEPLOY="true"), clear=True), self.assertRaises(RuntimeError):
+            release.check_release_gate()
 
     def test_first_release_only_on_exact_approved_merge(self):
         env = dict(GATE, GITHUB_EVENT_NAME="push", EVENT_BEFORE=release.FIRST_RELEASE_BASE,
@@ -101,6 +101,33 @@ class ReleaseTests(unittest.TestCase):
         for key in ("EVENT_BEFORE", "HEAD_COMMIT_MESSAGE", "GITHUB_REF"):
             with self.subTest(key=key), patch.dict(os.environ, dict(env, **{key: "different"}), clear=True), self.assertRaises(RuntimeError):
                 release.check_release_gate()
+
+    def test_degraded_recovery_only_for_exact_first_attempt_and_current_version(self):
+        degraded = dict(OLD, Health="Red", HealthStatus="Degraded")
+        env = dict(GATE, GITHUB_EVENT_NAME="push", EVENT_BEFORE=release.FIRST_RELEASE_BASE, HEAD_COMMIT_MESSAGE=release.FIRST_RELEASE_TITLE)
+        with patch.dict(os.environ, env, clear=True):
+            self.assertTrue(release.target_ready_for_release(degraded))
+            for change in ({"Status": "Updating"}, {"VersionLabel": "other"}, {"HealthStatus": "Severe"}, {"Health": "Yellow"}):
+                self.assertFalse(release.target_ready_for_release(dict(degraded, **change)))
+        with patch.dict(os.environ, GATE, clear=True):
+            self.assertFalse(release.target_ready_for_release(degraded))
+        with patch.dict(os.environ, dict(env, GITHUB_RUN_ATTEMPT="2"), clear=True):
+            self.assertFalse(release.target_ready_for_release(degraded))
+            with self.assertRaises(RuntimeError):
+                release.check_release_gate()
+
+    def test_degraded_recovery_requires_live_api_health_before_upload(self):
+        degraded = dict(OLD, Health="Red", HealthStatus="Degraded")
+        env = dict(GATE, GITHUB_EVENT_NAME="push", EVENT_BEFORE=release.FIRST_RELEASE_BASE, HEAD_COMMIT_MESSAGE=release.FIRST_RELEASE_TITLE)
+        with patch.dict(os.environ, env, clear=True), patch.object(release, "check_bundle"), patch.object(release, "get_environment", return_value=degraded), patch.object(release, "get_version", return_value={"SourceBundle": {"S3Bucket": "bucket", "S3Key": "key"}}), patch.object(release, "aws", side_effect=[{"Account": ACCOUNT}, {"LocationConstraint": release.REGION}]) as aws, patch.object(release, "check_health", side_effect=RuntimeError("unhealthy")), self.assertRaises(RuntimeError):
+            release.deploy(Path("bundle.zip"))
+        self.assertEqual(aws.call_count, 2)
+
+    def test_failed_release_diagnoses_persistent_previous_version_without_redeploying(self):
+        with patch.object(release, "get_environment", return_value=OLD) as environment, patch.object(release, "report_live_target") as report, patch.object(release.time, "sleep"), patch.object(release, "summary"), self.assertRaises(RuntimeError):
+            release.wait_for_deployment("new")
+        self.assertEqual(environment.call_count, 10)
+        report.assert_called_once()
 
     def test_first_release_stops_if_production_version_changed(self):
         env = dict(GATE, GITHUB_EVENT_NAME="push", EVENT_BEFORE=release.FIRST_RELEASE_BASE, HEAD_COMMIT_MESSAGE=release.FIRST_RELEASE_TITLE)
@@ -182,7 +209,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(aws.call_count, 3)
         health.assert_called_once()
         wait.assert_not_called()
-        summary.assert_any_call("Previous production version, API and DB verified healthy after rejected update.")
+        summary.assert_any_call("Previous version remains current; API and DB OK after rejected update.")
 
     def test_concurrent_production_change_prevents_update(self):
         with patch.dict(os.environ, GATE, clear=True), patch.object(release, "check_bundle"), patch.object(release, "check_target", return_value=(ACCOUNT, release.artifact_bucket(ACCOUNT), OLD)), patch.object(release, "get_environment", return_value=dict(OLD, VersionLabel="changed")), patch.object(release, "aws") as aws, patch.object(release, "verify_uploaded_bundle"), patch.object(release, "verify_registered_version"), patch.object(release, "summary"), self.assertRaises(RuntimeError):
