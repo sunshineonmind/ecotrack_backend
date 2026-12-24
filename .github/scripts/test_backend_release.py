@@ -36,16 +36,18 @@ class ReleaseTests(unittest.TestCase):
     def test_runtime_access_is_release_only_and_exactly_scoped(self):
         bucket = f"arn:aws:s3:::elasticbeanstalk-eu-south-1-{ACCOUNT}"
         runtime = bucket + "/resources/environments/e-txg8dvx6mf/_runtime/_embedded_extensions/TravelWaste/*"
+        runtime_versions = bucket + "/resources/environments/e-txg8dvx6mf/_runtime/_versions/TravelWaste/tw-*"
         read = release.session_policy(ACCOUNT, False)["Statement"]
         write = release.session_policy(ACCOUNT, True)["Statement"]
         self.assertNotIn(runtime, json.dumps(read))
-        self.assertEqual([s for s in write if s["Resource"] == runtime], [{"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "s3:PutObjectAcl"], "Resource": runtime}])
+        self.assertNotIn(runtime_versions, json.dumps(read))
+        self.assertEqual([s for s in write if "s3:PutObjectAcl" in ([s["Action"]] if isinstance(s["Action"], str) else s["Action"])], [{"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "s3:PutObjectAcl"], "Resource": [runtime, runtime_versions]}])
         self.assertEqual([s for s in write if s["Resource"] == bucket], [{"Effect": "Allow", "Action": ["s3:GetBucketLocation", "s3:ListBucket"], "Resource": bucket}])
         self.assertNotIn("s3:ListBucket", json.dumps(read))
         self.assertNotIn("s3:PutObjectAcl", json.dumps(read))
         self.assertNotIn("s3:DeleteObject", json.dumps(write))
-        writable = {s["Resource"] for s in write if "s3:PutObject" in ([s["Action"]] if isinstance(s["Action"], str) else s["Action"])}
-        self.assertEqual(writable, {bucket + "/travelwaste-backend/releases/*", runtime})
+        writable = {resource for s in write if "s3:PutObject" in ([s["Action"]] if isinstance(s["Action"], str) else s["Action"]) for resource in ([s["Resource"]] if isinstance(s["Resource"], str) else s["Resource"])}
+        self.assertEqual(writable, {bucket + "/travelwaste-backend/releases/*", runtime, runtime_versions})
 
     def test_bucket_acl_read_and_regional_autoscaling_are_exactly_scoped(self):
         bucket = f"arn:aws:s3:::elasticbeanstalk-eu-south-1-{ACCOUNT}"

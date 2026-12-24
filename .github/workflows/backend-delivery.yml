@@ -113,8 +113,8 @@ jobs:
       github.ref == 'refs/heads/main' &&
       ((github.event_name == 'push' &&
         github.run_attempt == 1 &&
-        github.event.before == '2ef30774f9273e68fe4eb5f8272c9ef30435b162' &&
-        startsWith(github.event.head_commit.message, 'Owner-approved controlled TravelWaste deploy with automatic event diagnostics')) ||
+        github.event.before == 'f6df7a460f2518c88db31bd2b80749d347bd0c5c' &&
+        startsWith(github.event.head_commit.message, 'Owner-approved controlled TravelWaste deploy with scoped runtime version copy')) ||
        (github.event_name == 'workflow_dispatch' &&
         vars.AWS_BACKEND_RELEASE_ENABLED == 'true' &&
         inputs.operation == 'deploy'))
