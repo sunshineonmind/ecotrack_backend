@@ -14,7 +14,11 @@ This workflow packages the backend, verifies the existing AWS environment, and (
 
 Push reviewed workflow changes onto main, or choose **Run workflow → verify**. The preflight checks the OIDC account, the exact production environment ID, Ready/Green, the registered current application version/source bundle, the standard S3 bucket's region and the two public HTTPS health endpoints. A successful run verifies access; it does not prove deployment/rollback or restore a database.
 
-## Controlled first release
+## One-time controlled first release (owner approved)
+
+For the initial collaudo only, the owner confirmed that no operational data needs preserving and explicitly requested no snapshot. The workflow permits one deployment on the reviewed merge from the exact previous main SHA and matching merge title, only while the environment is still running `TravelWaste-version-8`. This does not claim that a backup exists. All subsequent pushes are disabled; later production deployments require the standard backup confirmation and release variable.
+
+## Controlled subsequent manual release
 
 1. Review the exact main commit, confirm database backup and migration readiness; verify environment health and the current application version. Do not skip the auth/TLS checks for feature releases.
 2. Set `AWS_BACKEND_RELEASE_ENABLED` to `true`, leave `AWS_BACKEND_AUTO_DEPLOY` unset/false.
@@ -24,7 +28,7 @@ Push reviewed workflow changes onto main, or choose **Run workflow → verify**.
 
 ## Unattended releases (after first release)
 
-The first release is intentionally manual-only. A separate reviewed workflow change is required to enable pushes to main after a successful controlled release, verified rollback readiness and database restore/backup procedures. Only then set `AWS_BACKEND_AUTO_DEPLOY=true`; both enabled flags are required for unattended publishing. Disable either to stop automatic publishing. The workflow retains no long-lived credentials and does not create, delete or rebuild environments. AWS service roles retain their existing responsibilities. Storage and old application versions can accumulate; review retention deliberately without deleting rollback candidates.
+Except for the exact owner-approved first merge, automatic pushes are disabled. A separate reviewed workflow change is required to enable general pushes to main after a successful controlled release, verified rollback readiness and database restore/backup procedures. Only then set `AWS_BACKEND_AUTO_DEPLOY=true`; both enabled flags are required for unattended publishing. Disable either to stop automatic publishing. The workflow retains no long-lived credentials and does not create, delete or rebuild environments. AWS service roles retain their existing responsibilities. Storage and old application versions can accumulate; review retention deliberately without deleting rollback candidates.
 
 ## Rollback
 
