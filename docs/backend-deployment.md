@@ -16,14 +16,14 @@ Push reviewed workflow changes onto main, or choose **Run workflow → verify**.
 
 ## One-time controlled first release (owner approved)
 
-For the initial collaudo only, the owner confirmed that no operational data needs preserving and explicitly requested no snapshot. The workflow permits one deployment on the reviewed merge from the exact previous main SHA and matching merge title, only while the environment is still running `TravelWaste-version-8`. This does not claim that a backup exists. All subsequent pushes are disabled; later production deployments require the standard backup confirmation and release variable.
+For the initial collaudo only, the owner confirmed that no operational data needs preserving and explicitly requested no snapshot. The first attempt created a version but AWS optional pre-processing failed without a detailed reason. This reviewed retry permits one deployment on the exact next merge and matching merge title, only while the environment is still running `TravelWaste-version-8`. This does not claim that a backup exists. All subsequent pushes are disabled; later production deployments require the standard backup confirmation and release variable.
 
 ## Controlled subsequent manual release
 
 1. Review the exact main commit, confirm database backup and migration readiness; verify environment health and the current application version. Do not skip the auth/TLS checks for feature releases.
 2. Set `AWS_BACKEND_RELEASE_ENABLED` to `true`, leave `AWS_BACKEND_AUTO_DEPLOY` unset/false.
 3. Run **Backend delivery → Run workflow → main → deploy** with the full main commit SHA, the currently running Elastic Beanstalk version and backup confirmation.
-4. Workflow checks/digests the ZIP, uploads under `travelwaste-backend/releases/` (no overwrite/delete), creates a unique application version, waits for validation, rechecks previous version and environment health, and updates only the version of the already existing environment. It verifies Ready/Green and both health endpoints twice. A failed preflight blocks the release. A failed/timeout deployment needs inspection; do not retry blindly.
+4. Workflow checks/digests the ZIP, uploads under `travelwaste-backend/releases/` (no overwrite/delete), downloads the stored ZIP and verifies its SHA-256, creates a unique standard S3-backed version (no optional pre-processing; the bundle rejects env.yaml and .ebextensions), verifies the registered source and status, rechecks previous version and environment health, and updates only the version of the already existing environment. It verifies Ready/Green and both health endpoints twice. A failed preflight blocks the release. A failed/timeout deployment needs inspection; do not retry blindly.
 5. The job summary records the previous and proposed application version. Keep the previous version and its S3 source bundle available. Inspect Elastic Beanstalk events and application logs after a failure.
 
 ## Unattended releases (after first release)
