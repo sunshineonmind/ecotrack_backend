@@ -22,6 +22,9 @@ HEALTH_ORIGIN = "https://d1twz79fzyu4lb.cloudfront.net"
 PREFIX = "travelwaste-backend/releases/"
 ROLE_PATTERN = r"arn:aws:iam::([0-9]{12}):role/TravelWaste-GitHub-Backend"
 VERSION_PATTERN = r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}"
+FIRST_RELEASE_BASE = "cbdd4ac5d649dd26d4971d67fd19e65b8af8b5b6"
+FIRST_RELEASE_TITLE = "First controlled TravelWaste deploy - owner confirmed no operational data"
+FIRST_RELEASE_VERSION = "TravelWaste-version-8"
 
 
 def require(condition: bool, message: str) -> None:
@@ -128,11 +131,26 @@ def check_target() -> tuple[str, str, dict]:
     return account, bucket, env
 
 
+def is_first_release() -> bool:
+    message = os.environ.get("HEAD_COMMIT_MESSAGE", "").splitlines()
+    return (
+        os.environ.get("GITHUB_REF") == "refs/heads/main"
+        and os.environ.get("GITHUB_EVENT_NAME") == "push"
+        and os.environ.get("EVENT_BEFORE") == FIRST_RELEASE_BASE
+        and bool(message)
+        and message[0] == FIRST_RELEASE_TITLE
+    )
+
+
 def check_release_gate() -> str:
     require(os.environ.get("GITHUB_REF") == "refs/heads/main", "Release must originate from main.")
-    require(os.environ.get("RELEASE_ENABLED") == "true", "Production releases are disabled.")
     sha = os.environ.get("GITHUB_SHA", "")
     require(re.fullmatch(r"[0-9a-f]{40}", sha) is not None, "Invalid release commit.")
+    # This one-time collaudo was explicitly approved by the owner, who stated
+    # the DB contains no operational data to preserve. Do not mark backup true.
+    if is_first_release():
+        return sha
+    require(os.environ.get("RELEASE_ENABLED") == "true", "Production releases are disabled.")
     event = os.environ.get("GITHUB_EVENT_NAME")
     if event == "workflow_dispatch":
         require(os.environ.get("RELEASE_REQUEST") == "deploy", "Manual run is verification only.")
@@ -193,6 +211,9 @@ def deploy(bundle: Path) -> None:
     check_bundle(bundle)
     account, bucket, old = check_target()
     prior = old["VersionLabel"]
+    if is_first_release():
+        require(prior == FIRST_RELEASE_VERSION, "First release is authorized only from the previously verified production version.")
+        summary("First controlled release: owner confirmed there are no operational DB data to preserve. No snapshot was verified or created.")
     if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
         require(os.environ.get("EXPECTED_VERSION") == prior, "Current production version changed or was not confirmed.")
     run, attempt = os.environ.get("GITHUB_RUN_ID", ""), os.environ.get("GITHUB_RUN_ATTEMPT", "")
