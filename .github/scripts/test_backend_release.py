@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 import zipfile
@@ -38,7 +39,11 @@ class ReleaseTests(unittest.TestCase):
         read = release.session_policy(ACCOUNT, False)["Statement"]
         write = release.session_policy(ACCOUNT, True)["Statement"]
         self.assertNotIn(runtime, json.dumps(read))
-        self.assertEqual([s for s in write if s["Resource"] == runtime], [{"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject"], "Resource": runtime}])
+        self.assertEqual([s for s in write if s["Resource"] == runtime], [{"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "s3:GetObjectAcl", "s3:PutObjectAcl"], "Resource": runtime}])
+        self.assertEqual([s for s in write if s["Action"] == "s3:ListBucket"], [{"Effect": "Allow", "Action": "s3:ListBucket", "Resource": bucket}])
+        self.assertNotIn("s3:ListBucket", json.dumps(read))
+        self.assertNotIn("s3:PutObjectAcl", json.dumps(read))
+        self.assertNotIn("s3:DeleteObject", json.dumps(write))
         writable = {s["Resource"] for s in write if "s3:PutObject" in ([s["Action"]] if isinstance(s["Action"], str) else s["Action"])}
         self.assertEqual(writable, {bucket + "/travelwaste-backend/releases/*", runtime})
 
@@ -139,6 +144,19 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual(calls[-1], ("elasticbeanstalk", "update-environment", "--environment-id", release.ENVIRONMENT_ID, "--version-label", "tw-aaaaaaaaaaaa-123-1"))
             self.assertIn("--if-none-match", calls[0])
             self.assertIn("--no-process", calls[1])
+
+    def test_rejected_update_checks_old_version_without_retry_or_rollback(self):
+        def call(*args):
+            if args[:2] == ("elasticbeanstalk", "update-environment"):
+                raise subprocess.CalledProcessError(254, args)
+            return {}
+        with patch.dict(os.environ, GATE, clear=True), patch.object(release, "check_bundle"), patch.object(release, "check_target", return_value=(ACCOUNT, release.artifact_bucket(ACCOUNT), OLD)), patch.object(release, "get_environment", return_value=OLD) as environment, patch.object(release, "aws", side_effect=call) as aws, patch.object(release, "verify_uploaded_bundle"), patch.object(release, "verify_registered_version"), patch.object(release, "check_health") as health, patch.object(release, "wait_for_deployment") as wait, patch.object(release, "summary") as summary, self.assertRaises(subprocess.CalledProcessError):
+            release.deploy(Path("bundle.zip"))
+        self.assertEqual(environment.call_count, 2)
+        self.assertEqual(aws.call_count, 3)
+        health.assert_called_once()
+        wait.assert_not_called()
+        summary.assert_any_call("Previous production version, API and DB verified healthy after rejected update.")
 
     def test_concurrent_production_change_prevents_update(self):
         with patch.dict(os.environ, GATE, clear=True), patch.object(release, "check_bundle"), patch.object(release, "check_target", return_value=(ACCOUNT, release.artifact_bucket(ACCOUNT), OLD)), patch.object(release, "get_environment", return_value=dict(OLD, VersionLabel="changed")), patch.object(release, "aws") as aws, patch.object(release, "verify_uploaded_bundle"), patch.object(release, "verify_registered_version"), patch.object(release, "summary"), self.assertRaises(RuntimeError):

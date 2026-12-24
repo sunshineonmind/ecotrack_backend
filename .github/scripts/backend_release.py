@@ -24,8 +24,8 @@ PREFIX = "travelwaste-backend/releases/"
 RUNTIME_PREFIX = f"resources/environments/{ENVIRONMENT_ID}/_runtime/_embedded_extensions/{APPLICATION}/"
 ROLE_PATTERN = r"arn:aws:iam::([0-9]{12}):role/TravelWaste-GitHub-Backend"
 VERSION_PATTERN = r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}"
-FIRST_RELEASE_BASE = "8a9bb641d3e3d280bfde0bce48f3e3d26288b5c0"
-FIRST_RELEASE_TITLE = "Retry first controlled TravelWaste deploy - scoped runtime write"
+FIRST_RELEASE_BASE = "a85b386c694a02bad0c02230da248da3a561e099"
+FIRST_RELEASE_TITLE = "Retry first controlled TravelWaste deploy - scoped runtime ACL"
 FIRST_RELEASE_VERSION = "TravelWaste-version-8"
 
 
@@ -55,9 +55,10 @@ def session_policy(account: str, write: bool) -> dict:
     if write:
         statements.extend([
             {"Effect": "Allow", "Action": ["s3:PutObject", "s3:GetObject"], "Resource": bucket + "/" + PREFIX + "*"},
-            # UpdateEnvironment needs access to generated embedded extension objects.
-            # Permit only reads/writes for this exact application and environment.
-            {"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject"], "Resource": bucket + "/" + RUNTIME_PREFIX + "*"},
+            # Beanstalk S3 operations documented for customer-owned environment storage.
+            # ACL changes are permitted only on this precise embedded extensions prefix.
+            {"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "s3:GetObjectAcl", "s3:PutObjectAcl"], "Resource": bucket + "/" + RUNTIME_PREFIX + "*"},
+            {"Effect": "Allow", "Action": "s3:ListBucket", "Resource": bucket},
             {"Effect": "Allow", "Action": "elasticbeanstalk:CreateApplicationVersion", "Resource": [base + "application/" + APPLICATION, base + "applicationversion/" + APPLICATION + "/tw-*"]},
             {"Effect": "Allow", "Action": "elasticbeanstalk:UpdateEnvironment", "Resource": base + "environment/" + APPLICATION + "/" + ENVIRONMENT,
              "Condition": {"ArnLike": {"elasticbeanstalk:FromApplicationVersion": base + "applicationversion/" + APPLICATION + "/tw-*"}}},
@@ -249,7 +250,19 @@ def deploy(bundle: Path) -> None:
     # Guard against a concurrent manual deployment outside GitHub Actions.
     current = get_environment()
     require(current.get("Status") == "Ready" and current.get("Health") == "Green" and current.get("VersionLabel") == prior, "Production changed during upload; no environment update performed.")
-    aws("elasticbeanstalk", "update-environment", "--environment-id", ENVIRONMENT_ID, "--version-label", label)
+    try:
+        aws("elasticbeanstalk", "update-environment", "--environment-id", ENVIRONMENT_ID, "--version-label", label)
+    except subprocess.CalledProcessError:
+        # Never roll back automatically after an API error. Inspect the live target.
+        try:
+            observed = get_environment()
+            summary(f"After rejected update: {observed['VersionLabel']} | {observed.get('Status')} | {observed.get('Health')}.")
+            if observed["VersionLabel"] == prior and observed.get("Status") == "Ready" and observed.get("Health") == "Green":
+                check_health()
+                summary("Previous production version, API and DB verified healthy after rejected update.")
+        except (RuntimeError, ValueError, KeyError, OSError, subprocess.SubprocessError):
+            summary("Post-failure verification incomplete; inspect the environment before retrying.")
+        raise
     wait_for_deployment(label)
     summary(f"Published {label}; Elastic Beanstalk Ready/Green and both public health endpoints verified twice.")
     summary("No database rollback was performed. Previous version remains registered; restore it only after checking migration compatibility and backup.")
