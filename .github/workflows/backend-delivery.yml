@@ -111,8 +111,8 @@ jobs:
     if: >-
       github.ref == 'refs/heads/main' &&
       ((github.event_name == 'push' &&
-        github.event.before == 'cbdd4ac5d649dd26d4971d67fd19e65b8af8b5b6' &&
-        startsWith(github.event.head_commit.message, 'First controlled TravelWaste deploy - owner confirmed no operational data')) ||
+        github.event.before == '69c86aa94217b58135be5936aeb92b796147bb82' &&
+        startsWith(github.event.head_commit.message, 'Retry first controlled TravelWaste deploy - verified standard ZIP')) ||
        (github.event_name == 'workflow_dispatch' &&
         vars.AWS_BACKEND_RELEASE_ENABLED == 'true' &&
         inputs.operation == 'deploy'))
