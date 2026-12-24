@@ -91,16 +91,47 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 release.check_bundle(bundle)
 
+    def test_stored_bundle_mismatch_blocks_release(self):
+        with tempfile.TemporaryDirectory() as root:
+            bundle = Path(root) / "bundle.zip"
+            bundle.write_bytes(b"expected data")
+            def wrong_download(*args):
+                Path(args[-1]).write_bytes(b"tampered data")
+                return {}
+            with patch.object(release, "aws", side_effect=wrong_download), self.assertRaises(RuntimeError):
+                release.verify_uploaded_bundle(bundle, ACCOUNT, "bucket", "key")
+
+    def test_registered_source_and_status(self):
+        for status in ("UNPROCESSED", "Unprocessed", None):
+            with self.subTest(status=status), patch.object(release, "get_version", return_value={"SourceBundle": {"S3Bucket": "bucket", "S3Key": "key"}, "Status": status}):
+                release.verify_registered_version("label", "bucket", "key")
+        for version in ({"SourceBundle": {"S3Bucket": "bucket", "S3Key": "key"}, "Status": "FAILED"},
+                        {"SourceBundle": {"S3Bucket": "bucket", "S3Key": "other"}, "Status": "UNPROCESSED"}):
+            with patch.object(release, "get_version", return_value=version), self.assertRaises(RuntimeError):
+                release.verify_registered_version("label", "bucket", "key")
+
+    def test_new_bundle_rejects_ebextensions(self):
+        with tempfile.TemporaryDirectory() as root:
+            bundle = Path(root) / "bundle.zip"
+            members = ["package.json", "package-lock.json", "dist/server.js", "dist/scripts/runMigration.js", "certs/global-bundle.pem", ".platform/hooks/predeploy/01_run_migration.sh", ".ebextensions/unreviewed.config"]
+            with zipfile.ZipFile(bundle, "w") as archive:
+                for name in members:
+                    archive.writestr(name, "test fixture")
+            bundle.with_suffix(".sha256").write_text(hashlib.sha256(bundle.read_bytes()).hexdigest())
+            with self.assertRaises(RuntimeError):
+                release.check_bundle(bundle)
+
     def test_release_only_updates_expected_env_version(self):
-        with patch.dict(os.environ, GATE, clear=True), patch.object(release, "check_bundle"), patch.object(release, "check_target", return_value=(ACCOUNT, release.artifact_bucket(ACCOUNT), OLD)), patch.object(release, "get_environment", return_value=OLD), patch.object(release, "aws") as aws, patch.object(release, "wait_for_processing"), patch.object(release, "wait_for_deployment"), patch.object(release, "summary"):
+        with patch.dict(os.environ, GATE, clear=True), patch.object(release, "check_bundle"), patch.object(release, "check_target", return_value=(ACCOUNT, release.artifact_bucket(ACCOUNT), OLD)), patch.object(release, "get_environment", return_value=OLD), patch.object(release, "aws") as aws, patch.object(release, "verify_uploaded_bundle"), patch.object(release, "verify_registered_version"), patch.object(release, "wait_for_deployment"), patch.object(release, "summary"):
             release.deploy(Path("bundle.zip"))
             calls = [call.args for call in aws.call_args_list]
             self.assertEqual([call[:2] for call in calls], [("s3api", "put-object"), ("elasticbeanstalk", "create-application-version"), ("elasticbeanstalk", "update-environment")])
             self.assertEqual(calls[-1], ("elasticbeanstalk", "update-environment", "--environment-id", release.ENVIRONMENT_ID, "--version-label", "tw-aaaaaaaaaaaa-123-1"))
             self.assertIn("--if-none-match", calls[0])
+            self.assertIn("--no-process", calls[1])
 
     def test_concurrent_production_change_prevents_update(self):
-        with patch.dict(os.environ, GATE, clear=True), patch.object(release, "check_bundle"), patch.object(release, "check_target", return_value=(ACCOUNT, release.artifact_bucket(ACCOUNT), OLD)), patch.object(release, "get_environment", return_value=dict(OLD, VersionLabel="changed")), patch.object(release, "aws") as aws, patch.object(release, "wait_for_processing"), patch.object(release, "summary"), self.assertRaises(RuntimeError):
+        with patch.dict(os.environ, GATE, clear=True), patch.object(release, "check_bundle"), patch.object(release, "check_target", return_value=(ACCOUNT, release.artifact_bucket(ACCOUNT), OLD)), patch.object(release, "get_environment", return_value=dict(OLD, VersionLabel="changed")), patch.object(release, "aws") as aws, patch.object(release, "verify_uploaded_bundle"), patch.object(release, "verify_registered_version"), patch.object(release, "summary"), self.assertRaises(RuntimeError):
             release.deploy(Path("bundle.zip"))
         self.assertEqual(aws.call_count, 2)
 
