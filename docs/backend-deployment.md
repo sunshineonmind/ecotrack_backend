@@ -24,7 +24,7 @@ Push reviewed workflow changes onto main, or choose **Run workflow → verify**.
 
 ## Unattended releases (after first release)
 
-Set `AWS_BACKEND_AUTO_DEPLOY=true` only when reviewed main commits are ready for deployment and database restore/backup procedures are in place. Both enabled flags are required. Disable either to stop automatic publishing. The workflow retains no long-lived credentials and does not create, delete or rebuild environments. AWS service roles retain their existing responsibilities. Storage and old application versions can accumulate; review retention deliberately without deleting rollback candidates.
+The first release is intentionally manual-only. A separate reviewed workflow change is required to enable pushes to main after a successful controlled release, verified rollback readiness and database restore/backup procedures. Only then set `AWS_BACKEND_AUTO_DEPLOY=true`; both enabled flags are required for unattended publishing. Disable either to stop automatic publishing. The workflow retains no long-lived credentials and does not create, delete or rebuild environments. AWS service roles retain their existing responsibilities. Storage and old application versions can accumulate; review retention deliberately without deleting rollback candidates.
 
 ## Rollback
 
