@@ -1,0 +1,51 @@
+name: Storage backend checks
+on:
+  push:
+    branches:
+      - feature/storage-rules
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  storage-checks:
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: ci-only-root
+          MYSQL_DATABASE: travelwaste_ci
+          MYSQL_USER: ecotrack_ci
+          MYSQL_PASSWORD: ci-only-password
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h localhost"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=12
+    env:
+      DB_HOST: 127.0.0.1
+      NODE_ENV: test
+      SESSION_COOKIE_SECURE: "false"
+      DB_PORT: 3306
+      DB_NAME: travelwaste_ci
+      DB_USER: ecotrack_ci
+      DB_PASSWORD: ci-only-password
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - name: Trust isolated test MySQL CA
+        run: docker cp "${{ job.services.mysql.id }}:/var/lib/mysql/ca.pem" certs/global-bundle.pem
+      - name: Verify migrations and idempotence
+        run: |
+          node dist/scripts/runMigration.js
+          node dist/scripts/runMigration.js
+      - name: Verify REST API and database persistence
+        run: node --test test/integration/storage-api.integration.cjs

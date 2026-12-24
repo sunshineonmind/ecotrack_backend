@@ -4,6 +4,12 @@ import dotenv from "dotenv";
 import { db } from "./config/database";
 import mapsRouter from "./routes/maps";
 import practicesRouter from "./routes/practices";
+import storageRouter, { mapStorageRouter } from "./routes/storage";
+import authRouter from "./routes/auth";
+import usersRouter from "./routes/users";
+import {resourceRouter,invoiceRouter} from "./routes/business";
+import mapExtrasRouter,{catalogImages} from "./routes/mapExtras";
+import {authenticate,authorizeMethod,protectMutation} from "./auth/identity";
 
 dotenv.config();
 
@@ -17,13 +23,23 @@ app.use(
   })
 );
 
-app.use(express.json());
+app.disable("x-powered-by");
+app.use("/api", (_req,res,next)=>{res.setHeader("Cache-Control","no-store");res.setHeader("X-Content-Type-Options","nosniff");next();});
+app.use(express.json({limit:"4mb"}));
+app.use("/api",protectMutation);
+app.use("/api/auth",authRouter);
+app.use("/api/users",authenticate,usersRouter);
+app.use("/api/resources",authenticate,authorizeMethod,resourceRouter);
+app.use("/api/invoices",authenticate,authorizeMethod,invoiceRouter);
 
 // Maps API
-app.use("/api/maps", mapsRouter);
+app.use("/api/maps", authenticate, mapExtrasRouter, mapStorageRouter);
+app.use("/api/maps", authenticate, authorizeMethod, mapsRouter);
+app.use("/api/storage/catalog",authenticate,catalogImages);
+app.use("/api/storage", authenticate, storageRouter);
 
 // Practices API
-app.use("/api/practices", practicesRouter);
+app.use("/api/practices", authenticate, authorizeMethod, practicesRouter);
 
 // Health check API
 app.get("/api/health", (_req, res) => {
