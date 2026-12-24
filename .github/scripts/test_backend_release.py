@@ -47,6 +47,14 @@ class ReleaseTests(unittest.TestCase):
         writable = {s["Resource"] for s in write if "s3:PutObject" in ([s["Action"]] if isinstance(s["Action"], str) else s["Action"])}
         self.assertEqual(writable, {bucket + "/travelwaste-backend/releases/*", runtime})
 
+    def test_stack_access_is_release_only_and_read_only(self):
+        stack = f"arn:aws:cloudformation:eu-south-1:{ACCOUNT}:stack/awseb-e-txg8dvx6mf-stack/*"
+        expected = ["cloudformation:GetTemplate", "cloudformation:DescribeStacks", "cloudformation:DescribeStackResources", "cloudformation:DescribeStackEvents", "cloudformation:ListStackResources"]
+        read = release.session_policy(ACCOUNT, False)["Statement"]
+        write = release.session_policy(ACCOUNT, True)["Statement"]
+        self.assertNotIn("cloudformation:", json.dumps(read))
+        self.assertEqual([s for s in write if "cloudformation:" in json.dumps(s["Action"])], [{"Effect": "Allow", "Action": expected, "Resource": stack}])
+
     def test_wrong_role_is_rejected(self):
         with patch.dict(os.environ, {"ROLE_ARN": "wrong"}, clear=True), self.assertRaises(RuntimeError):
             release.account_from_role()
