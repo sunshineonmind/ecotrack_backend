@@ -1,15 +1,34 @@
-name: Backend delivery - build and AWS preflight
+name: Backend delivery - build, AWS checks and opt-in release
 
 on:
   push:
-    branches: [main, ops/backend-delivery]
+    branches: [main, ops/backend-release]
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      operation:
+        description: Verify only or deploy the current main commit
+        type: choice
+        options: [verify, deploy]
+        default: verify
+      confirm_sha:
+        description: Full main commit SHA (required for deploy)
+        type: string
+        required: false
+      expected_version:
+        description: Currently running Elastic Beanstalk version (required for deploy)
+        type: string
+        required: false
+      backup_confirmed:
+        description: Confirm that a current database backup exists and migrations were reviewed
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
+# One delivery at a time; never cancel an active production release.
 concurrency:
   group: travelwaste-backend-main
   cancel-in-progress: false
@@ -19,17 +38,19 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - name: Test release safety and configuration
+        run: python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
           cache: npm
       - run: npm ci
       - run: npm run build
       - run: npm test --if-present
-      - name: Build Elastic Beanstalk source bundle
+      - name: Build and verify Elastic Beanstalk source bundle
         run: |
           set -euo pipefail
           test -s dist/server.js
@@ -39,11 +60,14 @@ jobs:
           mkdir -p "$RUNNER_TEMP/tw-release"
           zip -q -r "$RUNNER_TEMP/tw-release/travelwaste-backend.zip" package.json package-lock.json dist sql certs .platform
           unzip -t "$RUNNER_TEMP/tw-release/travelwaste-backend.zip"
+          sha256sum "$RUNNER_TEMP/tw-release/travelwaste-backend.zip" | cut -d ' ' -f1 > "$RUNNER_TEMP/tw-release/travelwaste-backend.sha256"
       - name: Save tested release bundle (no AWS upload)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: travelwaste-backend-${{ github.sha }}
-          path: ${{ runner.temp }}/tw-release/travelwaste-backend.zip
+          path: ${{ runner.temp }}/tw-release/
+          if-no-files-found: error
+          overwrite: true
           retention-days: 7
 
   preflight:
@@ -55,19 +79,15 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - name: Check role configuration
-        id: role_config
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Validate role and build read-only session policy
+        id: policy
         env:
           ROLE_ARN: ${{ secrets.AWS_BACKEND_ROLE_ARN }}
-        run: |
-          if [ -z "$ROLE_ARN" ]; then
-            echo "configured=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::Configure AWS_BACKEND_ROLE_ARN in repository Actions secrets. AWS preflight was not performed."
-          else
-            echo "configured=true" >> "$GITHUB_OUTPUT"
-          fi
+        run: python3 .github/scripts/backend_release.py policy read
       - name: Obtain temporary read-only OIDC credentials
-        if: steps.role_config.outputs.configured == 'true'
         uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: ${{ secrets.AWS_BACKEND_ROLE_ARN }}
@@ -75,33 +95,80 @@ jobs:
           role-session-name: tw-backend-preflight-${{ github.run_id }}
           mask-aws-account-id: true
           output-credentials: false
-          inline-session-policy: >-
-            {"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["elasticbeanstalk:DescribeEnvironments","elasticbeanstalk:DescribeApplicationVersions"],"Resource":"*","Condition":{"StringEquals":{"aws:RequestedRegion":"eu-south-1"}}}]}
-      - name: Verify the existing TravelWaste environment
-        if: steps.role_config.outputs.configured == 'true'
+          inline-session-policy: ${{ steps.policy.outputs.session_policy }}
+          retry-max-attempts: 3
+      - name: Verify the existing environment, storage bucket and public API
         env:
-          AWS_PAGER: ""
           ROLE_ARN: ${{ secrets.AWS_BACKEND_ROLE_ARN }}
+          AWS_PAGER: ''
+        run: python3 .github/scripts/backend_release.py verify
+
+  deploy:
+    needs: [package, preflight]
+    # Initial integration: hard-disable production writes until the scoped
+    # preflight has passed and a separate release-enablement review is approved.
+    # Both variables must also be explicitly enabled for unattended releases.
+    if: >-
+      false &&
+      github.ref == 'refs/heads/main' &&
+      vars.AWS_BACKEND_RELEASE_ENABLED == 'true' &&
+      ((github.event_name == 'workflow_dispatch' && inputs.operation == 'deploy') ||
+       (github.event_name == 'push' && vars.AWS_BACKEND_AUTO_DEPLOY == 'true'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Obtain the exact bundle from this workflow run
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: travelwaste-backend-${{ github.sha }}
+          path: ${{ runner.temp }}/tw-release
+      - name: Validate release gate and bundle before credentials
+        env:
+          RELEASE_ENABLED: ${{ vars.AWS_BACKEND_RELEASE_ENABLED }}
+          AUTO_DEPLOY: ${{ vars.AWS_BACKEND_AUTO_DEPLOY }}
+          RELEASE_REQUEST: ${{ inputs.operation }}
+          CONFIRM_SHA: ${{ inputs.confirm_sha }}
+          BACKUP_CONFIRMED: ${{ inputs.backup_confirmed }}
         run: |
           set -euo pipefail
-          account="$(aws sts get-caller-identity --query Account --output text)"
-          expected="$(printf '%s' "$ROLE_ARN" | cut -d: -f5)"
-          if [ "$account" != "$expected" ]; then
-            echo "::error::OIDC credentials resolved to a different AWS account"
-            exit 1
-          fi
-          aws elasticbeanstalk describe-environments --application-name TravelWaste --environment-names TravelWaste-prod --output json > "$RUNNER_TEMP/tw-env.json"
-          python3 - "$RUNNER_TEMP/tw-env.json" <<'PY'
-          import json, sys
-          with open(sys.argv[1]) as f:
-              envs = json.load(f).get("Environments", [])
-          if len(envs) != 1 or envs[0].get("EnvironmentName") != "TravelWaste-prod" or envs[0].get("ApplicationName") != "TravelWaste":
-              raise SystemExit("Expected production environment not found.")
-          env = envs[0]
-          print("OIDC account verified; TravelWaste-prod found in eu-south-1.")
-          print("Environment state:", env.get("Status"), "| Health:", env.get("Health"))
-          print("Current version:", env.get("VersionLabel"))
-          if env.get("Status") != "Ready" or env.get("Health") != "Green":
-              raise SystemExit("Environment is not ready and healthy; no production deployment will be attempted.")
-          print("Read-only verification successful; no AWS resources were changed.")
+          python3 - <<'PY'
+          import os, sys
+          from pathlib import Path
+          sys.path.insert(0, '.github/scripts')
+          import backend_release
+          backend_release.check_release_gate()
+          backend_release.check_bundle(Path(os.environ['RUNNER_TEMP']) / 'tw-release' / 'travelwaste-backend.zip')
           PY
+      - name: Build the release-scoped session policy
+        id: policy
+        env:
+          ROLE_ARN: ${{ secrets.AWS_BACKEND_ROLE_ARN }}
+        run: python3 .github/scripts/backend_release.py policy release
+      - name: Obtain temporary scoped AWS credentials
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ secrets.AWS_BACKEND_ROLE_ARN }}
+          aws-region: eu-south-1
+          role-session-name: tw-backend-release-${{ github.run_id }}
+          role-duration-seconds: 3600
+          mask-aws-account-id: true
+          output-credentials: false
+          inline-session-policy: ${{ steps.policy.outputs.session_policy }}
+          retry-max-attempts: 3
+      - name: Publish and verify production backend
+        env:
+          ROLE_ARN: ${{ secrets.AWS_BACKEND_ROLE_ARN }}
+          AWS_PAGER: ''
+          RELEASE_ENABLED: ${{ vars.AWS_BACKEND_RELEASE_ENABLED }}
+          AUTO_DEPLOY: ${{ vars.AWS_BACKEND_AUTO_DEPLOY }}
+          RELEASE_REQUEST: ${{ inputs.operation }}
+          CONFIRM_SHA: ${{ inputs.confirm_sha }}
+          EXPECTED_VERSION: ${{ inputs.expected_version }}
+          BACKUP_CONFIRMED: ${{ inputs.backup_confirmed }}
+        run: python3 .github/scripts/backend_release.py deploy "$RUNNER_TEMP/tw-release/travelwaste-backend.zip"

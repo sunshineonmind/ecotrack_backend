@@ -1,0 +1,99 @@
+import hashlib
+import json
+import os
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from unittest.mock import patch
+
+import backend_release as release
+
+ACCOUNT = "123456789012"  # Test fixture only.
+SHA = "a" * 40
+ROLE = f"arn:aws:iam::{ACCOUNT}:role/TravelWaste-GitHub-Backend"
+OLD = {"EnvironmentName": release.ENVIRONMENT, "ApplicationName": release.APPLICATION, "EnvironmentId": release.ENVIRONMENT_ID, "Status": "Ready", "Health": "Green", "VersionLabel": "TravelWaste-version-8"}
+GATE = {"ROLE_ARN": ROLE, "GITHUB_REF": "refs/heads/main", "GITHUB_SHA": SHA, "GITHUB_EVENT_NAME": "workflow_dispatch", "RELEASE_ENABLED": "true", "RELEASE_REQUEST": "deploy", "CONFIRM_SHA": SHA, "EXPECTED_VERSION": OLD["VersionLabel"], "BACKUP_CONFIRMED": "true", "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1"}
+
+
+class ReleaseTests(unittest.TestCase):
+    def test_read_policy_has_no_write(self):
+        data = release.session_policy(ACCOUNT, False)
+        actions = {action for stmt in data["Statement"] for action in ([stmt["Action"]] if isinstance(stmt["Action"], str) else stmt["Action"])}
+        self.assertEqual(actions, {"elasticbeanstalk:DescribeEnvironments", "elasticbeanstalk:DescribeApplicationVersions", "s3:GetBucketLocation"})
+
+    def test_release_policy_is_scoped(self):
+        data = release.session_policy(ACCOUNT, True)
+        self.assertLessEqual(len(json.dumps(data, separators=(",", ":"))), 2048)
+        updates = [s for s in data["Statement"] if s["Action"] == "elasticbeanstalk:UpdateEnvironment"]
+        self.assertEqual(len(updates), 1)
+        self.assertTrue(updates[0]["Resource"].endswith("environment/TravelWaste/TravelWaste-prod"))
+        self.assertTrue(updates[0]["Condition"]["ArnLike"]["elasticbeanstalk:FromApplicationVersion"].endswith("/tw-*"))
+        self.assertNotIn("AdministratorAccess", json.dumps(data))
+        self.assertNotIn("s3:DeleteObject", json.dumps(data))
+
+    def test_wrong_role_is_rejected(self):
+        with patch.dict(os.environ, {"ROLE_ARN": "wrong"}, clear=True), self.assertRaises(RuntimeError):
+            release.account_from_role()
+
+    def test_manual_gate_requires_all_confirmations(self):
+        with patch.dict(os.environ, GATE, clear=True):
+            self.assertEqual(release.check_release_gate(), SHA)
+        for name in ("GITHUB_REF", "RELEASE_ENABLED", "RELEASE_REQUEST", "CONFIRM_SHA", "BACKUP_CONFIRMED"):
+            with self.subTest(name=name), patch.dict(os.environ, dict(GATE, **{name: "wrong"}), clear=True), self.assertRaises(RuntimeError):
+                release.check_release_gate()
+
+    def test_push_requires_separate_opt_in(self):
+        with patch.dict(os.environ, dict(GATE, GITHUB_EVENT_NAME="push"), clear=True), self.assertRaises(RuntimeError):
+            release.check_release_gate()
+        with patch.dict(os.environ, dict(GATE, GITHUB_EVENT_NAME="push", AUTO_DEPLOY="true"), clear=True):
+            self.assertEqual(release.check_release_gate(), SHA)
+
+    def test_wrong_environment_is_rejected(self):
+        with patch.object(release, "aws", return_value={"Environments": [dict(OLD, EnvironmentId="wrong")]}), self.assertRaises(RuntimeError):
+            release.get_environment()
+
+    def test_wrong_account_stops_before_writes(self):
+        with patch.dict(os.environ, GATE, clear=True), patch.object(release, "aws", return_value={"Account": "wrong"}) as aws, self.assertRaises(RuntimeError):
+            release.check_target()
+        self.assertEqual(aws.call_count, 1)
+
+    def test_bundle_integrity(self):
+        with tempfile.TemporaryDirectory() as root:
+            bundle = Path(root) / "bundle.zip"
+            members = ["package.json", "package-lock.json", "dist/server.js", "dist/scripts/runMigration.js", "certs/global-bundle.pem", ".platform/hooks/predeploy/01_run_migration.sh"]
+            with zipfile.ZipFile(bundle, "w") as archive:
+                for name in members:
+                    archive.writestr(name, "test fixture")
+            bundle.with_suffix(".sha256").write_text(hashlib.sha256(bundle.read_bytes()).hexdigest())
+            release.check_bundle(bundle)
+            bundle.with_suffix(".sha256").write_text("wrong")
+            with self.assertRaises(RuntimeError):
+                release.check_bundle(bundle)
+
+    def test_release_only_updates_expected_env_version(self):
+        with patch.dict(os.environ, GATE, clear=True), patch.object(release, "check_bundle"), patch.object(release, "check_target", return_value=(ACCOUNT, release.artifact_bucket(ACCOUNT), OLD)), patch.object(release, "get_environment", return_value=OLD), patch.object(release, "aws") as aws, patch.object(release, "wait_for_processing"), patch.object(release, "wait_for_deployment"), patch.object(release, "summary"):
+            release.deploy(Path("bundle.zip"))
+            calls = [call.args for call in aws.call_args_list]
+            self.assertEqual([call[:2] for call in calls], [("s3api", "put-object"), ("elasticbeanstalk", "create-application-version"), ("elasticbeanstalk", "update-environment")])
+            self.assertEqual(calls[-1], ("elasticbeanstalk", "update-environment", "--environment-id", release.ENVIRONMENT_ID, "--version-label", "tw-aaaaaaaaaaaa-123-1"))
+            self.assertIn("--if-none-match", calls[0])
+
+    def test_concurrent_production_change_prevents_update(self):
+        with patch.dict(os.environ, GATE, clear=True), patch.object(release, "check_bundle"), patch.object(release, "check_target", return_value=(ACCOUNT, release.artifact_bucket(ACCOUNT), OLD)), patch.object(release, "get_environment", return_value=dict(OLD, VersionLabel="changed")), patch.object(release, "aws") as aws, patch.object(release, "wait_for_processing"), patch.object(release, "summary"), self.assertRaises(RuntimeError):
+            release.deploy(Path("bundle.zip"))
+        self.assertEqual(aws.call_count, 2)
+
+    def test_new_release_rejected_on_previous_version_mismatch(self):
+        with patch.dict(os.environ, dict(GATE, EXPECTED_VERSION="wrong"), clear=True), patch.object(release, "check_bundle"), patch.object(release, "check_target", return_value=(ACCOUNT, release.artifact_bucket(ACCOUNT), OLD)), patch.object(release, "aws") as aws, self.assertRaises(RuntimeError):
+            release.deploy(Path("bundle.zip"))
+        aws.assert_not_called()
+
+    def test_post_deploy_checks_both_health_endpoints_twice(self):
+        with patch.object(release, "get_environment", side_effect=[OLD, dict(OLD, VersionLabel="new"), dict(OLD, VersionLabel="new")]), patch.object(release, "check_health") as health, patch.object(release.time, "sleep"):
+            release.wait_for_deployment("new")
+        self.assertEqual(health.call_count, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
