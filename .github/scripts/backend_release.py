@@ -1,0 +1,230 @@
+"""TravelWaste backend delivery: narrowly scoped AWS session and release checks."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+from pathlib import Path
+
+REGION = "eu-south-1"
+APPLICATION = "TravelWaste"
+ENVIRONMENT = "TravelWaste-prod"
+ENVIRONMENT_ID = "e-txg8dvx6mf"
+HEALTH_ORIGIN = "https://d1twz79fzyu4lb.cloudfront.net"
+PREFIX = "travelwaste-backend/releases/"
+ROLE_PATTERN = r"arn:aws:iam::([0-9]{12}):role/TravelWaste-GitHub-Backend"
+VERSION_PATTERN = r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}"
+
+
+def require(condition: bool, message: str) -> None:
+    if not condition:
+        raise RuntimeError(message)
+
+
+def account_from_role() -> str:
+    match = re.fullmatch(ROLE_PATTERN, os.environ.get("ROLE_ARN", ""))
+    require(match is not None, "Missing or invalid TravelWaste backend role ARN.")
+    return match.group(1)
+
+
+def artifact_bucket(account: str) -> str:
+    return f"elasticbeanstalk-{REGION}-{account}"
+
+
+def session_policy(account: str, write: bool) -> dict:
+    base = f"arn:aws:elasticbeanstalk:{REGION}:{account}:"
+    bucket = f"arn:aws:s3:::{artifact_bucket(account)}"
+    region_check = {"StringEquals": {"aws:RequestedRegion": REGION}}
+    statements = [
+        {"Effect": "Allow", "Action": ["elasticbeanstalk:DescribeEnvironments", "elasticbeanstalk:DescribeApplicationVersions"], "Resource": "*", "Condition": region_check},
+        {"Effect": "Allow", "Action": "s3:GetBucketLocation", "Resource": bucket},
+    ]
+    if write:
+        statements.extend([
+            {"Effect": "Allow", "Action": ["s3:PutObject", "s3:GetObject"], "Resource": bucket + "/" + PREFIX + "*"},
+            {"Effect": "Allow", "Action": "elasticbeanstalk:CreateApplicationVersion", "Resource": [base + "application/" + APPLICATION, base + "applicationversion/" + APPLICATION + "/tw-*"]},
+            {"Effect": "Allow", "Action": "elasticbeanstalk:UpdateEnvironment", "Resource": base + "environment/" + APPLICATION + "/" + ENVIRONMENT,
+             "Condition": {"ArnLike": {"elasticbeanstalk:FromApplicationVersion": base + "applicationversion/" + APPLICATION + "/tw-*"}}},
+        ])
+    return {"Version": "2012-10-17", "Statement": statements}
+
+
+def write_policy(mode: str) -> None:
+    require(mode in {"read", "release"}, "Unknown policy mode.")
+    account = account_from_role()
+    # The role's account is not a credential, but keep it out of public job logs.
+    print(f"::add-mask::{account}", flush=True)
+    policy = json.dumps(session_policy(account, mode == "release"), separators=(",", ":"))
+    require(len(policy) <= 2048, "STS session policy exceeds its plaintext limit.")
+    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+        output.write(f"session_policy={policy}\n")
+
+
+def aws(*args: str) -> dict:
+    result = subprocess.run(["aws", "--region", REGION, "--no-cli-pager", "--output", "json", *args], check=True, stdout=subprocess.PIPE, text=True, timeout=100)
+    return json.loads(result.stdout) if result.stdout.strip() else {}
+
+
+def summary(text: str) -> None:
+    print(text, flush=True)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as output:
+            output.write(text + "\n")
+
+
+def get_environment() -> dict:
+    envs = aws("elasticbeanstalk", "describe-environments", "--application-name", APPLICATION, "--environment-names", ENVIRONMENT).get("Environments", [])
+    require(len(envs) == 1, "Expected one matching environment.")
+    env = envs[0]
+    require(env.get("EnvironmentName") == ENVIRONMENT and env.get("ApplicationName") == APPLICATION and env.get("EnvironmentId") == ENVIRONMENT_ID, "Production environment identity does not match; stop.")
+    require(re.fullmatch(VERSION_PATTERN, env.get("VersionLabel", "")) is not None, "Missing or invalid environment version.")
+    return env
+
+
+def get_version(label: str) -> dict:
+    require(re.fullmatch(VERSION_PATTERN, label) is not None, "Invalid version label.")
+    versions = aws("elasticbeanstalk", "describe-application-versions", "--application-name", APPLICATION, "--version-labels", label).get("ApplicationVersions", [])
+    require(len(versions) == 1 and versions[0].get("VersionLabel") == label and versions[0].get("ApplicationName") == APPLICATION, "Expected application version was not found.")
+    return versions[0]
+
+
+def check_health() -> None:
+    for path in ("/api/health", "/api/health/db"):
+        request = urllib.request.Request(HEALTH_ORIGIN + path, headers={"Accept": "application/json", "Cache-Control": "no-cache", "User-Agent": "TravelWaste-release-check"})
+        with urllib.request.urlopen(request, timeout=12) as response:
+            final = urllib.parse.urlsplit(response.geturl())
+            expected = urllib.parse.urlsplit(HEALTH_ORIGIN)
+            require(final.scheme == "https" and final.netloc == expected.netloc and final.path == path, "Health endpoint redirected unexpectedly.")
+            require(response.status == 200 and response.headers.get_content_type() == "application/json", f"Unexpected response type or status from {path}.")
+            data = json.loads(response.read(16384))
+        require(isinstance(data, dict) and data.get("status") == "OK", f"Health check failed: {path}.")
+        if path.endswith("/db"):
+            require(data.get("database") == "connected", "Database check failed.")
+
+
+def check_target() -> tuple[str, str, dict]:
+    account = account_from_role()
+    require(aws("sts", "get-caller-identity").get("Account") == account, "AWS account does not match the repository role.")
+    env = get_environment()
+    require(env.get("Status") == "Ready" and env.get("Health") == "Green", "Production environment is not Ready/Green.")
+    previous = get_version(env["VersionLabel"])
+    source = previous.get("SourceBundle", {})
+    require(source.get("S3Bucket") and source.get("S3Key"), "No source bundle is registered for the current version; inspect rollback availability.")
+    bucket = artifact_bucket(account)
+    location = aws("s3api", "get-bucket-location", "--bucket", bucket, "--expected-bucket-owner", account)
+    require(location.get("LocationConstraint") == REGION, "Elastic Beanstalk storage bucket is not in the expected region.")
+    check_health()
+    summary(f"AWS account and environment verified: {ENVIRONMENT} | Ready | Green.")
+    summary("Existing version: " + env["VersionLabel"] + ". Source bundle registered; standard regional bucket verified.")
+    summary("Public API and database health: OK.")
+    return account, bucket, env
+
+
+def check_release_gate() -> str:
+    require(os.environ.get("GITHUB_REF") == "refs/heads/main", "Release must originate from main.")
+    require(os.environ.get("RELEASE_ENABLED") == "true", "Production releases are disabled.")
+    sha = os.environ.get("GITHUB_SHA", "")
+    require(re.fullmatch(r"[0-9a-f]{40}", sha) is not None, "Invalid release commit.")
+    event = os.environ.get("GITHUB_EVENT_NAME")
+    if event == "workflow_dispatch":
+        require(os.environ.get("RELEASE_REQUEST") == "deploy", "Manual run is verification only.")
+        require(os.environ.get("CONFIRM_SHA") == sha, "Enter the full current main commit SHA to confirm the manual release.")
+        require(os.environ.get("BACKUP_CONFIRMED") == "true", "Confirm a current database backup before the manual release.")
+    elif event == "push":
+        require(os.environ.get("AUTO_DEPLOY") == "true", "Automatic releases on push are disabled.")
+    else:
+        raise RuntimeError("Unexpected release event.")
+    return sha
+
+
+def check_bundle(bundle: Path) -> None:
+    require(bundle.is_file() and 0 < bundle.stat().st_size <= 500 * 1024 * 1024, "Missing or oversized release bundle.")
+    expected = bundle.with_suffix(".sha256").read_text(encoding="utf-8").strip()
+    with bundle.open("rb") as file:
+        actual = hashlib.file_digest(file, "sha256").hexdigest()
+    require(expected == actual, "Release bundle digest mismatch.")
+    with zipfile.ZipFile(bundle) as archive:
+        names = set(archive.namelist())
+        required = {"package.json", "package-lock.json", "dist/server.js", "dist/scripts/runMigration.js", "certs/global-bundle.pem", ".platform/hooks/predeploy/01_run_migration.sh"}
+        require(required <= names and archive.testzip() is None, "Incomplete or invalid release ZIP.")
+        for name in names:
+            path = Path(name)
+            require(not path.is_absolute() and ".." not in path.parts and path.parts[0] in {"package.json", "package-lock.json", "dist", "sql", "certs", ".platform"}, "Unexpected release ZIP member.")
+
+
+def wait_for_processing(label: str) -> None:
+    for _ in range(24):
+        status = get_version(label).get("Status")
+        if status == "Processed":
+            return
+        require(status in {"Processing", "Unprocessed", "Building"}, f"Version processing failed: {status}.")
+        time.sleep(10)
+    raise RuntimeError("Timed out validating the application version; the environment was not updated.")
+
+
+def wait_for_deployment(label: str) -> None:
+    healthy = 0
+    for _ in range(45):
+        env = get_environment()
+        if env.get("Status") == "Ready" and env.get("Health") == "Green" and env.get("VersionLabel") == label:
+            try:
+                check_health()
+                healthy += 1
+                if healthy >= 2:
+                    return
+            except (RuntimeError, ValueError, OSError):
+                healthy = 0
+        else:
+            healthy = 0
+        time.sleep(15)
+    raise RuntimeError("New version did not become healthy. Inspect Elastic Beanstalk events and the database before restoring a previous version.")
+
+
+def deploy(bundle: Path) -> None:
+    sha = check_release_gate()
+    check_bundle(bundle)
+    account, bucket, old = check_target()
+    prior = old["VersionLabel"]
+    if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
+        require(os.environ.get("EXPECTED_VERSION") == prior, "Current production version changed or was not confirmed.")
+    run, attempt = os.environ.get("GITHUB_RUN_ID", ""), os.environ.get("GITHUB_RUN_ATTEMPT", "")
+    require(run.isdecimal() and attempt.isdecimal(), "Invalid GitHub run identity.")
+    label = f"tw-{sha[:12]}-{run}-{attempt}"
+    key = PREFIX + label + ".zip"
+    summary(f"Previous version (code rollback candidate): {prior}")
+    summary(f"Proposed application version: {label} | commit: {sha}")
+    aws("s3api", "put-object", "--bucket", bucket, "--key", key, "--body", str(bundle), "--expected-bucket-owner", account, "--if-none-match", "*", "--checksum-algorithm", "SHA256")
+    aws("elasticbeanstalk", "create-application-version", "--application-name", APPLICATION, "--version-label", label, "--description", "GitHub commit " + sha, "--source-bundle", f"S3Bucket={bucket},S3Key={key}", "--process")
+    wait_for_processing(label)
+    # Guard against a concurrent manual deployment outside GitHub Actions.
+    current = get_environment()
+    require(current.get("Status") == "Ready" and current.get("Health") == "Green" and current.get("VersionLabel") == prior, "Production changed during upload; no environment update performed.")
+    aws("elasticbeanstalk", "update-environment", "--environment-id", ENVIRONMENT_ID, "--version-label", label)
+    wait_for_deployment(label)
+    summary(f"Published {label}; Elastic Beanstalk Ready/Green and both public health endpoints verified twice.")
+    summary("No database rollback was performed. Previous version remains registered; restore it only after checking migration compatibility and backup.")
+
+
+if __name__ == "__main__":
+    try:
+        mode = sys.argv[1]
+        if mode == "policy":
+            write_policy(sys.argv[2])
+        elif mode == "verify":
+            check_target()
+            summary("Read-only verification complete; no AWS resources were changed.")
+        elif mode == "deploy":
+            deploy(Path(sys.argv[2]))
+        else:
+            raise RuntimeError("Unknown delivery operation.")
+    except (RuntimeError, ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
+        print(f"::error::{error}", file=sys.stderr)
+        sys.exit(1)
