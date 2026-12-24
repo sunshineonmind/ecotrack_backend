@@ -49,6 +49,26 @@ class ReleaseTests(unittest.TestCase):
         with patch.dict(os.environ, dict(GATE, GITHUB_EVENT_NAME="push", AUTO_DEPLOY="true"), clear=True):
             self.assertEqual(release.check_release_gate(), SHA)
 
+    def test_first_release_only_on_exact_approved_merge(self):
+        env = dict(GATE, GITHUB_EVENT_NAME="push", EVENT_BEFORE=release.FIRST_RELEASE_BASE,
+                   HEAD_COMMIT_MESSAGE=release.FIRST_RELEASE_TITLE + "\n\nApproved first release.")
+        env.pop("RELEASE_ENABLED")
+        env.pop("BACKUP_CONFIRMED")
+        with patch.dict(os.environ, env, clear=True):
+            self.assertTrue(release.is_first_release())
+            self.assertEqual(release.check_release_gate(), SHA)
+        for key in ("EVENT_BEFORE", "HEAD_COMMIT_MESSAGE", "GITHUB_REF"):
+            with self.subTest(key=key), patch.dict(os.environ, dict(env, **{key: "different"}), clear=True), self.assertRaises(RuntimeError):
+                release.check_release_gate()
+
+    def test_first_release_stops_if_production_version_changed(self):
+        env = dict(GATE, GITHUB_EVENT_NAME="push", EVENT_BEFORE=release.FIRST_RELEASE_BASE, HEAD_COMMIT_MESSAGE=release.FIRST_RELEASE_TITLE)
+        env.pop("RELEASE_ENABLED")
+        env.pop("BACKUP_CONFIRMED")
+        with patch.dict(os.environ, env, clear=True), patch.object(release, "check_bundle"), patch.object(release, "check_target", return_value=(ACCOUNT, release.artifact_bucket(ACCOUNT), dict(OLD, VersionLabel="other"))), patch.object(release, "aws") as aws, self.assertRaises(RuntimeError):
+            release.deploy(Path("bundle.zip"))
+        aws.assert_not_called()
+
     def test_wrong_environment_is_rejected(self):
         with patch.object(release, "aws", return_value={"Environments": [dict(OLD, EnvironmentId="wrong")]}), self.assertRaises(RuntimeError):
             release.get_environment()
