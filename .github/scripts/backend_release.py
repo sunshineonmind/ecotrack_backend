@@ -22,10 +22,11 @@ ENVIRONMENT_ID = "e-txg8dvx6mf"
 HEALTH_ORIGIN = "https://d1twz79fzyu4lb.cloudfront.net"
 PREFIX = "travelwaste-backend/releases/"
 RUNTIME_PREFIX = f"resources/environments/{ENVIRONMENT_ID}/_runtime/_embedded_extensions/{APPLICATION}/"
+RUNTIME_VERSIONS_PREFIX = f"resources/environments/{ENVIRONMENT_ID}/_runtime/_versions/{APPLICATION}/tw-"
 ROLE_PATTERN = r"arn:aws:iam::([0-9]{12}):role/TravelWaste-GitHub-Backend"
 VERSION_PATTERN = r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}"
-FIRST_RELEASE_BASE = "2ef30774f9273e68fe4eb5f8272c9ef30435b162"
-FIRST_RELEASE_TITLE = "Owner-approved controlled TravelWaste deploy with automatic event diagnostics"
+FIRST_RELEASE_BASE = "f6df7a460f2518c88db31bd2b80749d347bd0c5c"
+FIRST_RELEASE_TITLE = "Owner-approved controlled TravelWaste deploy with scoped runtime version copy"
 FIRST_RELEASE_VERSION = "TravelWaste-version-8"
 
 
@@ -58,8 +59,9 @@ def session_policy(account: str, write: bool) -> dict:
         statements.extend([
             {"Effect": "Allow", "Action": ["s3:PutObject", "s3:GetObject"], "Resource": bucket + "/" + PREFIX + "*"},
             # Beanstalk S3 operations documented for customer-owned environment storage.
-            # ACL changes are permitted only on this precise embedded extensions prefix.
-            {"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "s3:PutObjectAcl"], "Resource": bucket + "/" + RUNTIME_PREFIX + "*"},
+            # CopyObject needs destination writes; ACL changes remain confined to
+            # the two owner-approved runtime prefixes for this application/environment.
+            {"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "s3:PutObjectAcl"], "Resource": [bucket + "/" + RUNTIME_PREFIX + "*", bucket + "/" + RUNTIME_VERSIONS_PREFIX + "*"]},
             {"Effect": "Allow", "Action": "s3:GetObjectAcl", "Resource": bucket + "/*"},
             {"Effect": "Allow", "Action": "autoscaling:Describe*", "Resource": "*", "Condition": region_check},
             # UpdateEnvironment explicitly requires GetTemplate on the environment stack.
