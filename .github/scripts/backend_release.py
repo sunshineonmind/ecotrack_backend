@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -22,8 +23,8 @@ HEALTH_ORIGIN = "https://d1twz79fzyu4lb.cloudfront.net"
 PREFIX = "travelwaste-backend/releases/"
 ROLE_PATTERN = r"arn:aws:iam::([0-9]{12}):role/TravelWaste-GitHub-Backend"
 VERSION_PATTERN = r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}"
-FIRST_RELEASE_BASE = "cbdd4ac5d649dd26d4971d67fd19e65b8af8b5b6"
-FIRST_RELEASE_TITLE = "First controlled TravelWaste deploy - owner confirmed no operational data"
+FIRST_RELEASE_BASE = "69c86aa94217b58135be5936aeb92b796147bb82"
+FIRST_RELEASE_TITLE = "Retry first controlled TravelWaste deploy - verified standard ZIP"
 FIRST_RELEASE_VERSION = "TravelWaste-version-8"
 
 
@@ -178,14 +179,29 @@ def check_bundle(bundle: Path) -> None:
             require(not path.is_absolute() and ".." not in path.parts and path.parts[0] in {"package.json", "package-lock.json", "dist", "sql", "certs", ".platform"}, "Unexpected release ZIP member.")
 
 
-def wait_for_processing(label: str) -> None:
-    for _ in range(24):
-        status = get_version(label).get("Status")
-        if status == "Processed":
-            return
-        require(status in {"Processing", "Unprocessed", "Building"}, f"Version processing failed: {status}.")
-        time.sleep(10)
-    raise RuntimeError("Timed out validating the application version; the environment was not updated.")
+def verify_uploaded_bundle(bundle: Path, account: str, bucket: str, key: str) -> None:
+    # Verify the stored bytes, not just the successful PutObject response.
+    with tempfile.TemporaryDirectory() as directory:
+        retrieved = Path(directory) / "retrieved.zip"
+        aws("s3api", "get-object", "--bucket", bucket, "--key", key, "--expected-bucket-owner", account, str(retrieved))
+        require(retrieved.is_file() and retrieved.stat().st_size == bundle.stat().st_size, "Uploaded bundle size mismatch.")
+        with retrieved.open("rb") as file:
+            digest = hashlib.file_digest(file, "sha256").hexdigest()
+        with bundle.open("rb") as file:
+            expected = hashlib.file_digest(file, "sha256").hexdigest()
+        require(digest == expected, "Uploaded source bundle SHA-256 mismatch; no environment update.")
+    summary("Stored S3 source bundle verified byte-for-byte (SHA-256).")
+
+
+def verify_registered_version(label: str, bucket: str, key: str) -> None:
+    version = get_version(label)
+    source = version.get("SourceBundle", {})
+    require(source.get("S3Bucket") == bucket and source.get("S3Key") == key, "Registered version points to an unexpected ZIP.")
+    status = str(version.get("Status") or "").upper()
+    require(status in {"", "UNPROCESSED", "PROCESSED"}, f"Unexpected application version status: {status}.")
+    # Standard S3-backed ZIP version: no env.yaml or .ebextensions accepted
+    # by check_bundle. Beanstalk performs platform validation during deploy.
+    summary("Registered standard ZIP version verified; platform validation occurs during deployment.")
 
 
 def wait_for_deployment(label: str) -> None:
@@ -223,8 +239,9 @@ def deploy(bundle: Path) -> None:
     summary(f"Previous version (code rollback candidate): {prior}")
     summary(f"Proposed application version: {label} | commit: {sha}")
     aws("s3api", "put-object", "--bucket", bucket, "--key", key, "--body", str(bundle), "--expected-bucket-owner", account, "--if-none-match", "*", "--checksum-algorithm", "SHA256")
-    aws("elasticbeanstalk", "create-application-version", "--application-name", APPLICATION, "--version-label", label, "--description", "GitHub commit " + sha, "--source-bundle", f"S3Bucket={bucket},S3Key={key}", "--process")
-    wait_for_processing(label)
+    verify_uploaded_bundle(bundle, account, bucket, key)
+    aws("elasticbeanstalk", "create-application-version", "--application-name", APPLICATION, "--version-label", label, "--description", "GitHub commit " + sha, "--source-bundle", f"S3Bucket={bucket},S3Key={key}", "--no-process")
+    verify_registered_version(label, bucket, key)
     # Guard against a concurrent manual deployment outside GitHub Actions.
     current = get_environment()
     require(current.get("Status") == "Ready" and current.get("Health") == "Green" and current.get("VersionLabel") == prior, "Production changed during upload; no environment update performed.")
