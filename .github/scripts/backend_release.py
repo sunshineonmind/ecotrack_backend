@@ -108,18 +108,43 @@ def get_version(label: str) -> dict:
     return versions[0]
 
 
+def check_health_endpoint(path: str) -> None:
+    request = urllib.request.Request(HEALTH_ORIGIN + path, headers={"Accept": "application/json", "Cache-Control": "no-cache", "User-Agent": "TravelWaste-release-check"})
+    with urllib.request.urlopen(request, timeout=12) as response:
+        final = urllib.parse.urlsplit(response.geturl())
+        expected = urllib.parse.urlsplit(HEALTH_ORIGIN)
+        require(final.scheme == "https" and final.netloc == expected.netloc and final.path == path, "Health endpoint redirected unexpectedly.")
+        require(response.status == 200 and response.headers.get_content_type() == "application/json", f"Unexpected response type or status from {path}.")
+        data = json.loads(response.read(16384))
+    require(isinstance(data, dict) and data.get("status") == "OK", f"Health check failed: {path}.")
+    if path.endswith("/db"):
+        require(data.get("database") == "connected", "Database check failed.")
+
+
 def check_health() -> None:
     for path in ("/api/health", "/api/health/db"):
-        request = urllib.request.Request(HEALTH_ORIGIN + path, headers={"Accept": "application/json", "Cache-Control": "no-cache", "User-Agent": "TravelWaste-release-check"})
-        with urllib.request.urlopen(request, timeout=12) as response:
-            final = urllib.parse.urlsplit(response.geturl())
-            expected = urllib.parse.urlsplit(HEALTH_ORIGIN)
-            require(final.scheme == "https" and final.netloc == expected.netloc and final.path == path, "Health endpoint redirected unexpectedly.")
-            require(response.status == 200 and response.headers.get_content_type() == "application/json", f"Unexpected response type or status from {path}.")
-            data = json.loads(response.read(16384))
-        require(isinstance(data, dict) and data.get("status") == "OK", f"Health check failed: {path}.")
-        if path.endswith("/db"):
-            require(data.get("database") == "connected", "Database check failed.")
+        check_health_endpoint(path)
+
+
+def report_live_target() -> None:
+    """Report live production version and each health endpoint without changing AWS."""
+    account = account_from_role()
+    require(aws("sts", "get-caller-identity").get("Account") == account, "AWS account does not match the repository role.")
+    env = get_environment()
+    summary(f"Observed production: {env['VersionLabel']} | {env.get('Status')} | {env.get('Health')} | {env.get('HealthStatus', 'not reported')}.")
+    try:
+        version = get_version(env['VersionLabel'])
+        summary(f"Current application version registration: {version.get('Status') or 'standard ZIP (no preprocessing status)' }.")
+    except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
+        summary("Current application version registration could not be verified.")
+    for path in ("/api/health", "/api/health/db"):
+        try:
+            check_health_endpoint(path)
+            summary(path + ": OK")
+        except urllib.error.HTTPError as error:
+            summary(path + f": HTTP {error.code} (health failed)")
+        except (RuntimeError, ValueError, OSError):
+            summary(path + ": health verification failed (invalid response or connection error)")
 
 
 def check_target() -> tuple[str, str, dict]:
@@ -277,6 +302,7 @@ if __name__ == "__main__":
         if mode == "policy":
             write_policy(sys.argv[2])
         elif mode == "verify":
+            report_live_target()
             check_target()
             summary("Read-only verification complete; no AWS resources were changed.")
         elif mode == "deploy":

@@ -55,6 +55,16 @@ class ReleaseTests(unittest.TestCase):
         self.assertNotIn("cloudformation:", json.dumps(read))
         self.assertEqual([s for s in write if "cloudformation:" in json.dumps(s["Action"])], [{"Effect": "Allow", "Action": expected, "Resource": stack}])
 
+    def test_live_report_checks_both_endpoints_even_when_environment_unhealthy(self):
+        env = dict(OLD, VersionLabel="tw-proposed", Status="Ready", Health="Yellow", HealthStatus="Warning")
+        with patch.dict(os.environ, GATE, clear=True), patch.object(release, "aws", return_value={"Account": ACCOUNT}) as aws, patch.object(release, "get_environment", return_value=env), patch.object(release, "get_version", return_value={"Status": "Unprocessed"}), patch.object(release, "check_health_endpoint", side_effect=[RuntimeError("test failure"), None]) as health, patch.object(release, "summary") as summary:
+            release.report_live_target()
+        aws.assert_called_once_with("sts", "get-caller-identity")
+        self.assertEqual(health.call_count, 2)
+        summary.assert_any_call("Observed production: tw-proposed | Ready | Yellow | Warning.")
+        summary.assert_any_call("/api/health: health verification failed (invalid response or connection error)")
+        summary.assert_any_call("/api/health/db: OK")
+
     def test_wrong_role_is_rejected(self):
         with patch.dict(os.environ, {"ROLE_ARN": "wrong"}, clear=True), self.assertRaises(RuntimeError):
             release.account_from_role()
