@@ -24,8 +24,8 @@ PREFIX = "travelwaste-backend/releases/"
 RUNTIME_PREFIX = f"resources/environments/{ENVIRONMENT_ID}/_runtime/_embedded_extensions/{APPLICATION}/"
 ROLE_PATTERN = r"arn:aws:iam::([0-9]{12}):role/TravelWaste-GitHub-Backend"
 VERSION_PATTERN = r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}"
-FIRST_RELEASE_BASE = "a85b386c694a02bad0c02230da248da3a561e099"
-FIRST_RELEASE_TITLE = "Retry first controlled TravelWaste deploy - scoped runtime ACL"
+FIRST_RELEASE_BASE = "e2207ab6cfc1b61d8744bfe4eb2ec1992f255527"
+FIRST_RELEASE_TITLE = "Retry first controlled TravelWaste deploy - scoped stack read"
 FIRST_RELEASE_VERSION = "TravelWaste-version-8"
 
 
@@ -59,6 +59,9 @@ def session_policy(account: str, write: bool) -> dict:
             # ACL changes are permitted only on this precise embedded extensions prefix.
             {"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "s3:GetObjectAcl", "s3:PutObjectAcl"], "Resource": bucket + "/" + RUNTIME_PREFIX + "*"},
             {"Effect": "Allow", "Action": "s3:ListBucket", "Resource": bucket},
+            # UpdateEnvironment explicitly requires GetTemplate on the environment stack.
+            {"Effect": "Allow", "Action": ["cloudformation:GetTemplate", "cloudformation:DescribeStacks", "cloudformation:DescribeStackResources", "cloudformation:DescribeStackEvents", "cloudformation:ListStackResources"],
+             "Resource": f"arn:aws:cloudformation:{REGION}:{account}:stack/awseb-{ENVIRONMENT_ID}-stack/*"},
             {"Effect": "Allow", "Action": "elasticbeanstalk:CreateApplicationVersion", "Resource": [base + "application/" + APPLICATION, base + "applicationversion/" + APPLICATION + "/tw-*"]},
             {"Effect": "Allow", "Action": "elasticbeanstalk:UpdateEnvironment", "Resource": base + "environment/" + APPLICATION + "/" + ENVIRONMENT,
              "Condition": {"ArnLike": {"elasticbeanstalk:FromApplicationVersion": base + "applicationversion/" + APPLICATION + "/tw-*"}}},
