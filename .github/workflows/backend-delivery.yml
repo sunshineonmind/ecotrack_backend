@@ -105,15 +105,13 @@ jobs:
 
   deploy:
     needs: [package, preflight]
-    # Initial integration: hard-disable production writes until the scoped
-    # preflight has passed and a separate release-enablement review is approved.
-    # Both variables must also be explicitly enabled for unattended releases.
+    # First production release is manual only. Even if both variables are
+    # enabled, pushes cannot deploy until separately reviewed after collaudo.
     if: >-
-      false &&
       github.ref == 'refs/heads/main' &&
       vars.AWS_BACKEND_RELEASE_ENABLED == 'true' &&
-      ((github.event_name == 'workflow_dispatch' && inputs.operation == 'deploy') ||
-       (github.event_name == 'push' && vars.AWS_BACKEND_AUTO_DEPLOY == 'true'))
+      github.event_name == 'workflow_dispatch' &&
+      inputs.operation == 'deploy'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
