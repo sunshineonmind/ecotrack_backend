@@ -105,15 +105,17 @@ jobs:
 
   deploy:
     needs: [package, preflight]
-    # Initial integration: hard-disable production writes until the scoped
-    # preflight has passed and a separate release-enablement review is approved.
-    # Both variables must also be explicitly enabled for unattended releases.
+    # A single reviewed first release is authorized by the owner (no operational
+    # data). Bind it to the exact previous main SHA and approved merge title.
+    # All later pushes remain disabled, even with both repository flags.
     if: >-
-      false &&
       github.ref == 'refs/heads/main' &&
-      vars.AWS_BACKEND_RELEASE_ENABLED == 'true' &&
-      ((github.event_name == 'workflow_dispatch' && inputs.operation == 'deploy') ||
-       (github.event_name == 'push' && vars.AWS_BACKEND_AUTO_DEPLOY == 'true'))
+      ((github.event_name == 'push' &&
+        github.event.before == 'cbdd4ac5d649dd26d4971d67fd19e65b8af8b5b6' &&
+        startsWith(github.event.head_commit.message, 'First controlled TravelWaste deploy - owner confirmed no operational data')) ||
+       (github.event_name == 'workflow_dispatch' &&
+        vars.AWS_BACKEND_RELEASE_ENABLED == 'true' &&
+        inputs.operation == 'deploy'))
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
@@ -130,6 +132,8 @@ jobs:
           path: ${{ runner.temp }}/tw-release
       - name: Validate release gate and bundle before credentials
         env:
+          EVENT_BEFORE: ${{ github.event.before }}
+          HEAD_COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
           RELEASE_ENABLED: ${{ vars.AWS_BACKEND_RELEASE_ENABLED }}
           AUTO_DEPLOY: ${{ vars.AWS_BACKEND_AUTO_DEPLOY }}
           RELEASE_REQUEST: ${{ inputs.operation }}
@@ -165,6 +169,8 @@ jobs:
         env:
           ROLE_ARN: ${{ secrets.AWS_BACKEND_ROLE_ARN }}
           AWS_PAGER: ''
+          EVENT_BEFORE: ${{ github.event.before }}
+          HEAD_COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
           RELEASE_ENABLED: ${{ vars.AWS_BACKEND_RELEASE_ENABLED }}
           AUTO_DEPLOY: ${{ vars.AWS_BACKEND_AUTO_DEPLOY }}
           RELEASE_REQUEST: ${{ inputs.operation }}
