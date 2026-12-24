@@ -105,9 +105,11 @@ jobs:
 
   deploy:
     needs: [package, preflight]
-    # The absent/false variables keep the entire job disabled. Both flags must
-    # be explicitly enabled for future unattended releases on main pushes.
+    # Initial integration: hard-disable production writes until the scoped
+    # preflight has passed and a separate release-enablement review is approved.
+    # Both variables must also be explicitly enabled for unattended releases.
     if: >-
+      false &&
       github.ref == 'refs/heads/main' &&
       vars.AWS_BACKEND_RELEASE_ENABLED == 'true' &&
       ((github.event_name == 'workflow_dispatch' && inputs.operation == 'deploy') ||
