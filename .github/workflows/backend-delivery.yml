@@ -113,8 +113,8 @@ jobs:
       github.ref == 'refs/heads/main' &&
       ((github.event_name == 'push' &&
         github.run_attempt == 1 &&
-        github.event.before == 'f6df7a460f2518c88db31bd2b80749d347bd0c5c' &&
-        startsWith(github.event.head_commit.message, 'Owner-approved controlled TravelWaste deploy with scoped runtime version copy')) ||
+        github.event.before == '6d8fc813dcf3becac06bf2fbfbd44c7bcb4705dc' &&
+        startsWith(github.event.head_commit.message, 'Owner-approved controlled TravelWaste deploy with scoped runtime cleanup')) ||
        (github.event_name == 'workflow_dispatch' &&
         vars.AWS_BACKEND_RELEASE_ENABLED == 'true' &&
         inputs.operation == 'deploy'))
@@ -151,15 +151,47 @@ jobs:
           backend_release.check_release_gate()
           backend_release.check_bundle(Path(os.environ['RUNNER_TEMP']) / 'tw-release' / 'travelwaste-backend.zip')
           PY
-      - name: Build the release-scoped session policy
+      - name: Build the bundle-preparation session policy
+        id: prepare_policy
+        env:
+          ROLE_ARN: ${{ secrets.AWS_BACKEND_ROLE_ARN }}
+        run: python3 .github/scripts/backend_release.py policy prepare
+      - name: Obtain temporary upload-only AWS credentials
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ secrets.AWS_BACKEND_ROLE_ARN }}
+          aws-region: eu-south-1
+          role-session-name: tw-backend-prepare-${{ github.run_id }}
+          role-duration-seconds: 3600
+          mask-aws-account-id: true
+          output-credentials: false
+          inline-session-policy: ${{ steps.prepare_policy.outputs.session_policy }}
+          retry-max-attempts: 3
+      - name: Upload and register verified backend bundle
+        id: prepared
+        env:
+          ROLE_ARN: ${{ secrets.AWS_BACKEND_ROLE_ARN }}
+          AWS_PAGER: ''
+          EVENT_BEFORE: ${{ github.event.before }}
+          HEAD_COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+          RELEASE_ENABLED: ${{ vars.AWS_BACKEND_RELEASE_ENABLED }}
+          AUTO_DEPLOY: ${{ vars.AWS_BACKEND_AUTO_DEPLOY }}
+          RELEASE_REQUEST: ${{ inputs.operation }}
+          CONFIRM_SHA: ${{ inputs.confirm_sha }}
+          EXPECTED_VERSION: ${{ inputs.expected_version }}
+          BACKUP_CONFIRMED: ${{ inputs.backup_confirmed }}
+        run: python3 .github/scripts/backend_release.py prepare "$RUNNER_TEMP/tw-release/travelwaste-backend.zip"
+
+      - name: Build the environment-update session policy
         id: policy
         env:
           ROLE_ARN: ${{ secrets.AWS_BACKEND_ROLE_ARN }}
         run: python3 .github/scripts/backend_release.py policy release
-      - name: Obtain temporary scoped AWS credentials
+      - name: Obtain temporary environment-update AWS credentials
         uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: ${{ secrets.AWS_BACKEND_ROLE_ARN }}
+          unset-current-credentials: true
           aws-region: eu-south-1
           role-session-name: tw-backend-release-${{ github.run_id }}
           role-duration-seconds: 3600
@@ -179,7 +211,8 @@ jobs:
           CONFIRM_SHA: ${{ inputs.confirm_sha }}
           EXPECTED_VERSION: ${{ inputs.expected_version }}
           BACKUP_CONFIRMED: ${{ inputs.backup_confirmed }}
-        run: python3 .github/scripts/backend_release.py deploy "$RUNNER_TEMP/tw-release/travelwaste-backend.zip"
+          PREPARED_PREVIOUS_VERSION: ${{ steps.prepared.outputs.previous_version }}
+        run: python3 .github/scripts/backend_release.py publish "$RUNNER_TEMP/tw-release/travelwaste-backend.zip"
 
   deployment-diagnostics:
     needs: [deploy]

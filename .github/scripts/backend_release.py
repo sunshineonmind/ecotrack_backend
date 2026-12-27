@@ -25,8 +25,8 @@ RUNTIME_PREFIX = f"resources/environments/{ENVIRONMENT_ID}/_runtime/_embedded_ex
 RUNTIME_VERSIONS_PREFIX = f"resources/environments/{ENVIRONMENT_ID}/_runtime/_versions/{APPLICATION}/tw-"
 ROLE_PATTERN = r"arn:aws:iam::([0-9]{12}):role/TravelWaste-GitHub-Backend"
 VERSION_PATTERN = r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}"
-FIRST_RELEASE_BASE = "f6df7a460f2518c88db31bd2b80749d347bd0c5c"
-FIRST_RELEASE_TITLE = "Owner-approved controlled TravelWaste deploy with scoped runtime version copy"
+FIRST_RELEASE_BASE = "6d8fc813dcf3becac06bf2fbfbd44c7bcb4705dc"
+FIRST_RELEASE_TITLE = "Owner-approved controlled TravelWaste deploy with scoped runtime cleanup"
 FIRST_RELEASE_VERSION = "TravelWaste-version-8"
 
 
@@ -45,7 +45,9 @@ def artifact_bucket(account: str) -> str:
     return f"elasticbeanstalk-{REGION}-{account}"
 
 
-def session_policy(account: str, write: bool) -> dict:
+def session_policy(account: str, mode: str) -> dict:
+    require(mode in {"read", "prepare", "release"}, "Unknown policy mode.")
+    write = mode != "read"
     base = f"arn:aws:elasticbeanstalk:{REGION}:{account}:"
     bucket = f"arn:aws:s3:::{artifact_bucket(account)}"
     region_check = {"StringEquals": {"aws:RequestedRegion": REGION}}
@@ -57,17 +59,24 @@ def session_policy(account: str, write: bool) -> dict:
         statements.append({"Effect": "Allow", "Action": "elasticbeanstalk:DescribeEvents", "Resource": [base + "application/" + APPLICATION, base + "environment/" + APPLICATION + "/" + ENVIRONMENT]})
     if write:
         statements.extend([
-            {"Effect": "Allow", "Action": ["s3:PutObject", "s3:GetObject"], "Resource": bucket + "/" + PREFIX + "*"},
+            {"Effect": "Allow", "Action": ["s3:PutObject", "s3:GetObject"] if mode == "prepare" else "s3:GetObject", "Resource": bucket + "/" + PREFIX + "*"},
+            {"Effect": "Allow", "Action": "s3:GetObjectAcl", "Resource": bucket + "/*"},
+        ])
+    if mode == "prepare":
+        statements.append({"Effect": "Allow", "Action": "elasticbeanstalk:CreateApplicationVersion", "Resource": [base + "application/" + APPLICATION, base + "applicationversion/" + APPLICATION + "/tw-*"]})
+    if mode == "release":
+        statements.extend([
             # Beanstalk S3 operations documented for customer-owned environment storage.
             # CopyObject needs destination writes; ACL changes remain confined to
             # the two owner-approved runtime prefixes for this application/environment.
             {"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "s3:PutObjectAcl"], "Resource": [bucket + "/" + RUNTIME_PREFIX + "*", bucket + "/" + RUNTIME_VERSIONS_PREFIX + "*"]},
-            {"Effect": "Allow", "Action": "s3:GetObjectAcl", "Resource": bucket + "/*"},
+            # AWS rejected cleanup of a generated runtime version; allow only
+            # the owner-approved tw-* version objects, never source ZIPs or extensions.
+            {"Effect": "Allow", "Action": "s3:DeleteObject", "Resource": bucket + "/" + RUNTIME_VERSIONS_PREFIX + "*"},
             {"Effect": "Allow", "Action": "autoscaling:Describe*", "Resource": "*", "Condition": region_check},
             # UpdateEnvironment explicitly requires GetTemplate on the environment stack.
             {"Effect": "Allow", "Action": ["cloudformation:GetTemplate", "cloudformation:DescribeStacks", "cloudformation:DescribeStackResources", "cloudformation:DescribeStackResource", "cloudformation:DescribeStackEvents", "cloudformation:ListStackResources"],
              "Resource": f"arn:aws:cloudformation:{REGION}:{account}:stack/awseb-{ENVIRONMENT_ID}-stack/*"},
-            {"Effect": "Allow", "Action": "elasticbeanstalk:CreateApplicationVersion", "Resource": [base + "application/" + APPLICATION, base + "applicationversion/" + APPLICATION + "/tw-*"]},
             {"Effect": "Allow", "Action": "elasticbeanstalk:UpdateEnvironment", "Resource": base + "environment/" + APPLICATION + "/" + ENVIRONMENT,
              "Condition": {"ArnLike": {"elasticbeanstalk:FromApplicationVersion": base + "applicationversion/" + APPLICATION + "/tw-*"}}},
         ])
@@ -75,11 +84,11 @@ def session_policy(account: str, write: bool) -> dict:
 
 
 def write_policy(mode: str) -> None:
-    require(mode in {"read", "release"}, "Unknown policy mode.")
+    require(mode in {"read", "prepare", "release"}, "Unknown policy mode.")
     account = account_from_role()
     # The role's account is not a credential, but keep it out of public job logs.
     print(f"::add-mask::{account}", flush=True)
-    policy = json.dumps(session_policy(account, mode == "release"), separators=(",", ":"))
+    policy = json.dumps(session_policy(account, mode), separators=(",", ":"))
     require(len(policy) <= 2048, "STS session policy exceeds its plaintext limit.")
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
         output.write(f"session_policy={policy}\n")
@@ -318,7 +327,13 @@ def wait_for_deployment(label: str) -> None:
         summary("Post-update live diagnosis incomplete; inspect the environment.")
     raise RuntimeError("New version did not become healthy. Inspect Elastic Beanstalk events and the database before restoring a previous version.")
 
-def deploy(bundle: Path) -> None:
+def release_label(sha: str) -> str:
+    run, attempt = os.environ.get("GITHUB_RUN_ID", ""), os.environ.get("GITHUB_RUN_ATTEMPT", "")
+    require(run.isdecimal() and attempt.isdecimal(), "Invalid GitHub run identity.")
+    return f"tw-{sha[:12]}-{run}-{attempt}"
+
+
+def prepare(bundle: Path) -> str:
     sha = check_release_gate()
     check_bundle(bundle)
     account, bucket, old = check_target()
@@ -328,15 +343,31 @@ def deploy(bundle: Path) -> None:
         summary("First controlled release: owner confirmed there are no operational DB data to preserve. No snapshot was verified or created.")
     if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
         require(os.environ.get("EXPECTED_VERSION") == prior, "Current production version changed or was not confirmed.")
-    run, attempt = os.environ.get("GITHUB_RUN_ID", ""), os.environ.get("GITHUB_RUN_ATTEMPT", "")
-    require(run.isdecimal() and attempt.isdecimal(), "Invalid GitHub run identity.")
-    label = f"tw-{sha[:12]}-{run}-{attempt}"
+    label = release_label(sha)
     key = PREFIX + label + ".zip"
     summary(f"Previous version (code rollback candidate): {prior}")
     summary(f"Proposed application version: {label} | commit: {sha}")
     aws("s3api", "put-object", "--bucket", bucket, "--key", key, "--body", str(bundle), "--expected-bucket-owner", account, "--if-none-match", "*", "--checksum-algorithm", "SHA256")
     verify_uploaded_bundle(bundle, account, bucket, key)
     aws("elasticbeanstalk", "create-application-version", "--application-name", APPLICATION, "--version-label", label, "--description", "GitHub commit " + sha, "--source-bundle", f"S3Bucket={bucket},S3Key={key}", "--no-process")
+    verify_registered_version(label, bucket, key)
+    return prior
+
+
+def publish(bundle: Path, prior: str) -> None:
+    sha = check_release_gate()
+    check_bundle(bundle)
+    require(re.fullmatch(VERSION_PATTERN, prior) is not None, "Invalid prepared previous version.")
+    account, bucket, env = check_target()
+    require(env["VersionLabel"] == prior, "Production changed after preparing the bundle; no environment update performed.")
+    if is_first_release():
+        require(prior == FIRST_RELEASE_VERSION, "First release is authorized only from the previously verified production version.")
+    if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
+        require(os.environ.get("EXPECTED_VERSION") == prior, "Current production version changed or was not confirmed.")
+    label = release_label(sha)
+    key = PREFIX + label + ".zip"
+    # Revalidate uploaded bytes and version under separate update-only credentials.
+    verify_uploaded_bundle(bundle, account, bucket, key)
     verify_registered_version(label, bucket, key)
     # Guard against a concurrent manual deployment outside GitHub Actions.
     current = get_environment()
@@ -376,8 +407,12 @@ if __name__ == "__main__":
         elif mode == "events":
             report_recent_events()
             report_live_target()
-        elif mode == "deploy":
-            deploy(Path(sys.argv[2]))
+        elif mode == "prepare":
+            prior = prepare(Path(sys.argv[2]))
+            with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                output.write(f"previous_version={prior}\n")
+        elif mode == "publish":
+            publish(Path(sys.argv[2]), os.environ.get("PREPARED_PREVIOUS_VERSION", ""))
         else:
             raise RuntimeError("Unknown delivery operation.")
     except (RuntimeError, ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
