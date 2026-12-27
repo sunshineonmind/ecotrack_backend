@@ -113,8 +113,8 @@ jobs:
       github.ref == 'refs/heads/main' &&
       ((github.event_name == 'push' &&
         github.run_attempt == 1 &&
-        github.event.before == '5133f1edfaa15af6b883e5effa634586a4af01f1' &&
-        startsWith(github.event.head_commit.message, 'Owner-approved TravelWaste deploy with verified shared extension permissions')) ||
+        github.event.before == '0109d60eac5ebbb98954e530c88b6c65d1932eaa' &&
+        startsWith(github.event.head_commit.message, 'Owner-approved TravelWaste deploy with verified bucket policy read')) ||
        (github.event_name == 'workflow_dispatch' &&
         vars.AWS_BACKEND_RELEASE_ENABLED == 'true' &&
         inputs.operation == 'deploy'))
