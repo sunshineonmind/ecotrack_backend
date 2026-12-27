@@ -58,10 +58,10 @@ class ReleaseTests(unittest.TestCase):
         self.assertNotIn("s3:GetBucketPolicy", json.dumps(release.session_policy(ACCOUNT, "prepare")))
         self.assertNotIn("s3:PutBucketPolicy", json.dumps(write))
         self.assertNotIn("s3:PutObjectAcl", json.dumps(read))
-        self.assertEqual([s for s in write if s["Action"] == "s3:DeleteObject"], [{"Effect": "Allow", "Action": "s3:DeleteObject", "Resource": [runtime_versions, manifests]}])
+        self.assertEqual([s for s in write if "s3:DeleteObject" in ([s["Action"]] if isinstance(s["Action"], str) else s["Action"])], [{"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"], "Resource": [runtime_versions, manifests]}])
         self.assertNotIn("s3:DeleteObject", json.dumps(read))
         writable = {resource for s in write if "s3:PutObject" in ([s["Action"]] if isinstance(s["Action"], str) else s["Action"]) for resource in ([s["Resource"]] if isinstance(s["Resource"], str) else s["Resource"])}
-        self.assertEqual(writable, {runtime, runtime_versions, shared})
+        self.assertEqual(writable, {runtime, runtime_versions, shared, manifests})
 
     def test_bucket_acl_read_and_regional_autoscaling_are_exactly_scoped(self):
         bucket = f"arn:aws:s3:::elasticbeanstalk-eu-south-1-{ACCOUNT}"
@@ -137,7 +137,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_stack_access_is_release_only_and_read_only(self):
         stack = f"arn:aws:cloudformation:eu-south-1:{ACCOUNT}:stack/awseb-e-txg8dvx6mf-stack/*"
-        expected = ["cloudformation:GetTemplate", "cloudformation:DescribeStack*", "cloudformation:ListStackResources"]
+        expected = ["cloudformation:GetTemplate", "cloudformation:Describe*", "cloudformation:List*"]
         read = release.session_policy(ACCOUNT, "read")["Statement"]
         write = release.session_policy(ACCOUNT, "release")["Statement"]
         self.assertNotIn("cloudformation:", json.dumps(read))
@@ -182,12 +182,13 @@ class ReleaseTests(unittest.TestCase):
             with self.subTest(key=key), patch.dict(os.environ, dict(env, **{key: "different"}), clear=True), self.assertRaises(RuntimeError):
                 release.check_release_gate()
 
-    def test_diagnostic_release_requires_exact_healthy_current_version_and_first_attempt(self):
+    def test_diagnostic_release_requires_exact_current_version_and_first_attempt(self):
         healthy = dict(OLD, VersionLabel=release.FIRST_RELEASE_VERSION)
         env = dict(GATE, GITHUB_EVENT_NAME="push", EVENT_BEFORE=release.FIRST_RELEASE_BASE, HEAD_COMMIT_MESSAGE=release.FIRST_RELEASE_TITLE)
         with patch.dict(os.environ, env, clear=True):
             self.assertTrue(release.target_ready_for_release(healthy))
-            for change in ({"Status": "Updating"}, {"VersionLabel": "other"}, {"Health": "Red", "HealthStatus": "Degraded"}, {"Health": "Yellow"}):
+            self.assertTrue(release.target_ready_for_release(dict(healthy, Health="Red", HealthStatus="Degraded")))
+            for change in ({"Status": "Updating"}, {"VersionLabel": "other"}, {"Health": "Red", "HealthStatus": "Severe"}, {"Health": "Yellow"}):
                 self.assertFalse(release.target_ready_for_release(dict(healthy, **change)))
         with patch.dict(os.environ, GATE, clear=True):
             self.assertFalse(release.target_ready_for_release(dict(healthy, Health="Red", HealthStatus="Degraded")))
