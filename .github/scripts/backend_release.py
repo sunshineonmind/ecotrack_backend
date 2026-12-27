@@ -29,9 +29,6 @@ RUNTIME_MANIFEST_PREFIX = f"resources/environments/{ENVIRONMENT_ID}/_runtime/ver
 RUNTIME_VERSIONS_PREFIX = f"resources/environments/{ENVIRONMENT_ID}/_runtime/_versions/{APPLICATION}/tw-"
 ROLE_PATTERN = r"arn:aws:iam::([0-9]{12}):role/TravelWaste-GitHub-Backend"
 VERSION_PATTERN = r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}"
-FIRST_RELEASE_BASE = "b8a864fcd9417e7c14f262790c8f3f6f00724819"
-FIRST_RELEASE_TITLE = "Owner-approved TravelWaste deploy with verified scaling permissions"
-FIRST_RELEASE_VERSION = "tw-d03d5f396384-52128962747-1"
 INSPECT_LABEL = "tw-710b9b100663-52082826126-1"
 INSPECT_START = "2026-12-27T08:40:00Z"
 INSPECT_END = "2026-12-27T08:46:00Z"
@@ -235,18 +232,14 @@ def report_live_target() -> None:
 
 
 def target_ready_for_release(env: dict) -> bool:
-    if env.get("Status") != "Ready" or env.get("Health") != "Green":
-        return False
-    if is_first_release():
-        return env.get("VersionLabel") == FIRST_RELEASE_VERSION
-    return True
+    return env.get("Status") == "Ready" and env.get("Health") == "Green"
 
 
 def check_target() -> tuple[str, str, dict]:
     account = account_from_role()
     require(aws("sts", "get-caller-identity").get("Account") == account, "AWS account does not match the repository role.")
     env = get_environment()
-    require(target_ready_for_release(env), "Production is not Ready/Green or its version does not match the approved diagnostic baseline.")
+    require(target_ready_for_release(env), "Production is not Ready/Green.")
     previous = get_version(env["VersionLabel"])
     source = previous.get("SourceBundle", {})
     require(source.get("S3Bucket") and source.get("S3Key"), "No source bundle is registered for the current version; inspect rollback availability.")
@@ -260,40 +253,59 @@ def check_target() -> tuple[str, str, dict]:
     return account, bucket, env
 
 
-def is_first_release() -> bool:
-    message = os.environ.get("HEAD_COMMIT_MESSAGE", "").splitlines()
-    return (
-        os.environ.get("GITHUB_REF") == "refs/heads/main"
-        and os.environ.get("GITHUB_EVENT_NAME") == "push"
-        and os.environ.get("GITHUB_RUN_ATTEMPT") == "1"
-        and os.environ.get("EVENT_BEFORE") == FIRST_RELEASE_BASE
-        and bool(message)
-        and message[0] == FIRST_RELEASE_TITLE
-    )
+def automatic_release() -> bool:
+    return os.environ.get("GITHUB_EVENT_NAME") == "push"
 
 
 def check_release_gate() -> str:
     require(os.environ.get("GITHUB_REF") == "refs/heads/main", "Release must originate from main.")
     sha = os.environ.get("GITHUB_SHA", "")
     require(re.fullmatch(r"[0-9a-f]{40}", sha) is not None, "Invalid release commit.")
-    # This one-time collaudo was explicitly approved by the owner, who stated
-    # the DB contains no operational data to preserve. Do not mark backup true.
-    if is_first_release():
-        return sha
-    require(os.environ.get("RELEASE_ENABLED") == "true", "Production releases are disabled.")
-    event = os.environ.get("GITHUB_EVENT_NAME")
-    if event == "workflow_dispatch":
+    if automatic_release():
+        require(os.environ.get("AUTO_DEPLOY") == "true", "Automatic deployments are paused.")
+        require(os.environ.get("GITHUB_RUN_ATTEMPT") == "1", "Do not automatically retry production deployments; review the live state first.")
+    elif os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
+        require(os.environ.get("RELEASE_ENABLED") == "true", "Manual production releases are disabled.")
         require(os.environ.get("RELEASE_REQUEST") == "deploy", "Manual run is verification only.")
         require(os.environ.get("CONFIRM_SHA") == sha, "Enter the full current main commit SHA to confirm the manual release.")
         require(os.environ.get("BACKUP_CONFIRMED") == "true", "Confirm a current database backup before the manual release.")
-    elif event == "push":
-        raise RuntimeError("Automatic releases on push are disabled.")
     else:
         raise RuntimeError("Unexpected release event.")
     return sha
 
 
-def check_bundle(bundle: Path) -> None:
+def automatic_path_allowed(path: str) -> bool:
+    # Default deny for migration, dependency, infrastructure and unknown paths.
+    if path.startswith(("src/scripts/", "src/config/")):
+        return False
+    return path.startswith(("src/", "docs/", ".github/", "tests/", "test/")) or path in {"README.md", ".gitignore"}
+
+
+def verify_automatic_source(prior: str, sha: str, account: str) -> None:
+    """Compare against the actually deployed source, not a possibly skipped push."""
+    version = get_version(prior)
+    description = re.fullmatch(r"GitHub commit ([0-9a-f]{40})", version.get("Description") or "")
+    require(description is not None, "Live source commit is not known; use a reviewed manual release.")
+    old_sha = description.group(1)
+    require(re.fullmatch(r"tw-" + old_sha[:12] + r"-[0-9]+-[0-9]+", prior) is not None, "Live version label does not match its commit.")
+    source = version.get("SourceBundle", {})
+    require(source.get("S3Bucket") == artifact_bucket(account) and source.get("S3Key") == PREFIX + prior + ".zip", "Live source bundle is not a known GitHub release.")
+    def git(*args: str) -> str:
+        return subprocess.run(["git", *args], check=True, capture_output=True, text=True, timeout=60).stdout
+    require(git("rev-parse", "HEAD").strip() == sha, "Checkout does not match the intended commit.")
+    try:
+        git("merge-base", "--is-ancestor", old_sha, sha)
+    except subprocess.CalledProcessError:
+        raise RuntimeError("Running commit is not an ancestor of this release; do not deploy an older or unrelated commit.") from None
+    changed = git("diff", "--name-only", "--no-renames", "-z", old_sha, sha, "--").split("\0")
+    restricted = sorted(path for path in changed if path and not automatic_path_allowed(path))
+    require(not restricted, "Manual release required for deployment-sensitive changes: " + ", ".join(restricted))
+    summary("Automatic release: verified genealogy and no pending migration, dependency or infrastructure changes since the live commit.")
+
+
+def check_bundle(bundle: Path, automatic: bool | None = None) -> None:
+    if automatic is None:
+        automatic = os.environ.get("GITHUB_EVENT_NAME") in {"push", "pull_request"}
     require(bundle.is_file() and 0 < bundle.stat().st_size <= 500 * 1024 * 1024, "Missing or oversized release bundle.")
     expected = bundle.with_suffix(".sha256").read_text(encoding="utf-8").strip()
     with bundle.open("rb") as file:
@@ -301,8 +313,13 @@ def check_bundle(bundle: Path) -> None:
     require(expected == actual, "Release bundle digest mismatch.")
     with zipfile.ZipFile(bundle) as archive:
         names = set(archive.namelist())
-        required = {"package.json", "package-lock.json", "dist/server.js", "dist/scripts/runMigration.js", "certs/global-bundle.pem", ".platform/hooks/predeploy/01_run_migration.sh"}
+        required = {"package.json", "package-lock.json", "dist/server.js", "certs/global-bundle.pem"}
+        if not automatic:
+            required |= {"dist/scripts/runMigration.js", ".platform/hooks/predeploy/01_run_migration.sh"}
         require(required <= names and archive.testzip() is None, "Incomplete or invalid release ZIP.")
+        if automatic:
+            forbidden = ("sql/", "dist/scripts/", ".platform/hooks/", ".platform/confighooks/")
+            require(not any(name.startswith(forbidden) and not name.endswith("/") for name in names), "Automatic ZIP must not contain SQL, migration runners or executable platform hooks.")
         for name in names:
             path = Path(name)
             require(not path.is_absolute() and ".." not in path.parts and path.parts[0] in {"package.json", "package-lock.json", "dist", "sql", "certs", ".platform"}, "Unexpected release ZIP member.")
@@ -380,10 +397,9 @@ def prepare(bundle: Path) -> str:
     check_bundle(bundle)
     account, bucket, old = check_target()
     prior = old["VersionLabel"]
-    if is_first_release():
-        require(prior == FIRST_RELEASE_VERSION, "First release is authorized only from the previously verified production version.")
-        summary("Controlled diagnostic redeployment of the same application source: owner previously confirmed there are no operational DB data to preserve. No snapshot was verified or created.")
-    if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
+    if automatic_release():
+        verify_automatic_source(prior, sha, account)
+    else:
         require(os.environ.get("EXPECTED_VERSION") == prior, "Current production version changed or was not confirmed.")
     label = release_label(sha)
     key = PREFIX + label + ".zip"
@@ -419,9 +435,9 @@ def publish(bundle: Path, prior: str) -> None:
     require(re.fullmatch(VERSION_PATTERN, prior) is not None, "Invalid prepared previous version.")
     account, bucket, env = check_target()
     require(env["VersionLabel"] == prior, "Production changed after preparing the bundle; no environment update performed.")
-    if is_first_release():
-        require(prior == FIRST_RELEASE_VERSION, "First release is authorized only from the previously verified production version.")
-    if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
+    if automatic_release():
+        verify_automatic_source(prior, sha, account)
+    else:
         require(os.environ.get("EXPECTED_VERSION") == prior, "Current production version changed or was not confirmed.")
     label = release_label(sha)
     key = PREFIX + label + ".zip"
