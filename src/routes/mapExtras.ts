@@ -1,7 +1,7 @@
 import {Router,type Request,type Response} from "express";
 import type {RowDataPacket,ResultSetHeader} from "mysql2/promise";
 import {requirePermission,actor} from "../auth/identity";
-import {transaction,lockConfig,readState,readBags,readConfig,revision,type Connection} from "../storage/repository";
+import {transaction,lockConfig,readState,readBags,readConfig,revision,readJsonObject,type Connection} from "../storage/repository";
 import {parseGrid,parsePosition,parseBag,parseImage,InputError,integer} from "../storage/validation";
 import {evaluate,newBlockingViolations,normalizeCode,type Bag} from "../storage/engine";
 import {db} from "../config/database";
@@ -75,7 +75,7 @@ router.get("/:id/storage/photos/:photoId",requirePermission("read"),run(async(re
 }));
 router.get("/:id/storage/history",requirePermission("read"),run(async(req,res)=>{
   const [rows]=await db.execute<RowDataPacket[]>("SELECT id,action,before_bag AS beforeBag,after_bag AS afterBag,actor,created_at AS createdAt FROM storage_layout_events WHERE map_id=? ORDER BY id DESC LIMIT 200",[mapId(req)]);
-  res.json(rows);
+  res.json(rows.map(row=>({...row,beforeBag:readJsonObject(row.beforeBag),afterBag:readJsonObject(row.afterBag)})));
 }));
 router.post("/:id/storage/snapshots",requirePermission("update"),run(async(req,res)=>{
   const id=mapId(req);
@@ -91,7 +91,7 @@ router.post("/:id/storage/snapshots",requirePermission("update"),run(async(req,r
 }));
 router.get("/:id/storage/snapshots/:snapshotId",requirePermission("read"),run(async(req,res)=>{
   const [rows]=await db.execute<RowDataPacket[]>("SELECT id,snapshot,revision,confirmed_by AS confirmedBy,confirmed_at AS confirmedAt FROM storage_map_snapshots WHERE map_id=? AND id=?",[mapId(req),integer(Number(req.params.snapshotId),"Snapshot")]);
-  if(!rows.length)throw new HttpError(404,"Snapshot non trovato.");res.json(rows[0]);
+  if(!rows.length)throw new HttpError(404,"Snapshot non trovato.");res.json({...rows[0],snapshot:readJsonObject(rows[0].snapshot)});
 }));
 export default router;
 export const catalogImages=Router();

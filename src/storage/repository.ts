@@ -4,6 +4,15 @@ import { createHash } from "node:crypto";
 import { evaluate, type Bag, type CatalogEntry, type Rule, type Grid, DEFAULT_GRID } from "./engine";
 
 export type Connection = PoolConnection;
+
+// MySQL decodes native JSON; MariaDB stores JSON as validated LONGTEXT.
+// Keep the API shape identical across both engines.
+export function readJsonObject(value:unknown):Record<string,unknown>|null {
+  if(value===null)return null;
+  const parsed=typeof value==="string"?JSON.parse(value):Buffer.isBuffer(value)?JSON.parse(value.toString("utf8")):value;
+  if(!parsed||typeof parsed!=="object"||Array.isArray(parsed))throw new Error("Invalid stored JSON object.");
+  return parsed as Record<string,unknown>;
+}
 export async function transaction<T>(work:(conn:Connection)=>Promise<T>):Promise<T> {
   const conn=await db.getConnection();
   try {

@@ -49,3 +49,85 @@ jobs:
           node dist/scripts/runMigration.js
       - name: Verify REST API and database persistence
         run: node --test test/integration/storage-api.integration.cjs
+
+  mariadb-checks:
+    name: MariaDB ${{ matrix.version }} compatibility
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ["10.11", "11.4"]
+    env:
+      DB_HOST: 127.0.0.1
+      DB_PORT: 3306
+      DB_NAME: travelwaste_ci
+      DB_USER: ecotrack_ci
+      DB_PASSWORD: ci-only-password
+      NODE_ENV: test
+      SESSION_COOKIE_SECURE: "false"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - name: Start isolated MariaDB with trusted TLS
+        env:
+          MARIADB_VERSION: ${{ matrix.version }}
+        run: |
+          set -euo pipefail
+          TLS="$RUNNER_TEMP/tw-mariadb-tls"
+          mkdir -p "$TLS" certs
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+            -subj '/CN=TravelWaste CI MariaDB CA' \
+            -keyout "$RUNNER_TEMP/tw-ci-ca.key" -out "$TLS/ca.pem"
+          openssl req -newkey rsa:2048 -nodes -subj '/CN=localhost' \
+            -keyout "$TLS/server.key" -out "$RUNNER_TEMP/tw-ci-server.csr"
+          printf '%s\n' 'subjectAltName=DNS:localhost,IP:127.0.0.1' 'extendedKeyUsage=serverAuth' > "$RUNNER_TEMP/tw-ci-server.ext"
+          openssl x509 -req -in "$RUNNER_TEMP/tw-ci-server.csr" -CA "$TLS/ca.pem" \
+            -CAkey "$RUNNER_TEMP/tw-ci-ca.key" -CAcreateserial -days 1 \
+            -extfile "$RUNNER_TEMP/tw-ci-server.ext" -out "$TLS/server.pem"
+          # Synthetic test key only, readable by the database user in the container.
+          chmod 755 "$TLS"
+          chmod 644 "$TLS/server.key" "$TLS/server.pem" "$TLS/ca.pem"
+          cp "$TLS/ca.pem" certs/global-bundle.pem
+          docker run -d --name tw-mariadb --publish 127.0.0.1:3306:3306 \
+            --mount "type=bind,source=$TLS,target=/tls,readonly" \
+            -e MARIADB_ROOT_PASSWORD=ci-only-root -e MARIADB_DATABASE="$DB_NAME" \
+            -e MARIADB_USER="$DB_USER" -e MARIADB_PASSWORD="$DB_PASSWORD" \
+            "mariadb:$MARIADB_VERSION" \
+            --ssl-ca=/tls/ca.pem --ssl-cert=/tls/server.pem --ssl-key=/tls/server.key --require-secure-transport=ON
+          for i in {1..60}; do
+            if node -e 'const {db}=require("./dist/config/database");(async()=>{try{const [r]=await db.query("SHOW SESSION STATUS LIKE ?",["Ssl_cipher"]);if(!r[0]?.Value)throw Error("TLS required");console.log("MariaDB TLS established");}finally{await db.end()}})().catch(()=>process.exitCode=1)' ; then
+              exit 0
+            fi
+            sleep 2
+          done
+          docker logs tw-mariadb
+          exit 1
+      - name: Execute all migrations twice on MariaDB
+        run: |
+          node dist/scripts/runMigration.js
+          node dist/scripts/runMigration.js
+      - name: Verify REST API and persisted JSON on MariaDB
+        run: node --test test/integration/storage-api.integration.cjs
+      - name: Validate manual deployment bundle without AWS access
+        run: |
+          set -euo pipefail
+          chmod +x .platform/hooks/predeploy/01_run_migration.sh
+          mkdir -p "$RUNNER_TEMP/tw-manual"
+          zip -qr "$RUNNER_TEMP/tw-manual/bundle.zip" package.json package-lock.json dist sql certs .platform
+          sha256sum "$RUNNER_TEMP/tw-manual/bundle.zip" | cut -d ' ' -f1 > "$RUNNER_TEMP/tw-manual/bundle.sha256"
+          python3 - <<'PY'
+          import os, sys
+          from pathlib import Path
+          sys.path.insert(0, ".github/scripts")
+          import backend_release
+          backend_release.check_bundle(Path(os.environ["RUNNER_TEMP"])/"tw-manual/bundle.zip", automatic=False)
+          PY
+      - name: Remove isolated container
+        if: always()
+        run: docker rm -f tw-mariadb || true
