@@ -107,14 +107,14 @@ jobs:
 
   deploy:
     needs: [package, preflight]
-    # One owner-approved recovery attempt from the observed old version.
+    # One owner-approved diagnostic attempt from the verified healthy version.
     # All other pushes and retries of this run are blocked.
     if: >-
       github.ref == 'refs/heads/main' &&
       ((github.event_name == 'push' &&
         github.run_attempt == 1 &&
-        github.event.before == '6d8fc813dcf3becac06bf2fbfbd44c7bcb4705dc' &&
-        startsWith(github.event.head_commit.message, 'Owner-approved controlled TravelWaste deploy with scoped runtime cleanup')) ||
+        github.event.before == 'd06e84be91f9332522846d7914d6a7e2736ff8d0' &&
+        startsWith(github.event.head_commit.message, 'Owner-approved TravelWaste deploy with temporary S3 diagnostics')) ||
        (github.event_name == 'workflow_dispatch' &&
         vars.AWS_BACKEND_RELEASE_ENABLED == 'true' &&
         inputs.operation == 'deploy'))
