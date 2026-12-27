@@ -38,21 +38,27 @@ class ReleaseTests(unittest.TestCase):
         runtime = bucket + "/resources/environments/e-txg8dvx6mf/_runtime/_embedded_extensions/TravelWaste/*"
         runtime_versions = bucket + "/resources/environments/e-txg8dvx6mf/_runtime/_versions/TravelWaste/tw-*"
         shared = bucket + "/resources/_runtime/_embedded_extensions/TravelWaste/*"
+        manifests = bucket + "/resources/environments/e-txg8dvx6mf/_runtime/versions/manifest_*"
         read = release.session_policy(ACCOUNT, "read")["Statement"]
         write = release.session_policy(ACCOUNT, "release")["Statement"]
         self.assertNotIn(runtime, json.dumps(read))
         self.assertNotIn(runtime_versions, json.dumps(read))
         self.assertNotIn(shared, json.dumps(read))
+        self.assertNotIn(manifests, json.dumps(read))
+        self.assertNotIn(manifests, json.dumps(release.session_policy(ACCOUNT, "prepare")))
+        self.assertNotIn(manifests, json.dumps(release.session_policy(ACCOUNT, "inspect")))
         self.assertNotIn(shared, json.dumps(release.session_policy(ACCOUNT, "prepare")))
         self.assertEqual([s for s in write if s["Resource"] == shared], [{"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject"], "Resource": shared}])
         self.assertEqual([s for s in write if "s3:PutObjectAcl" in ([s["Action"]] if isinstance(s["Action"], str) else s["Action"])], [{"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "s3:PutObjectAcl"], "Resource": [runtime, runtime_versions]}])
-        self.assertEqual([s for s in write if s["Resource"] == bucket], [{"Effect": "Allow", "Action": ["s3:GetBucketLocation", "s3:ListBucket", "s3:GetBucketPolicy"], "Resource": bucket}])
+        self.assertEqual([s for s in write if s["Resource"] == bucket], [{"Effect": "Allow", "Action": ["s3:GetBucket*", "s3:ListBucket"], "Resource": bucket}])
         self.assertNotIn("s3:ListBucket", json.dumps(read))
+        self.assertNotIn("s3:GetBucket*", json.dumps(read))
+        self.assertNotIn("s3:GetBucket*", json.dumps(release.session_policy(ACCOUNT, "prepare")))
         self.assertNotIn("s3:GetBucketPolicy", json.dumps(read))
         self.assertNotIn("s3:GetBucketPolicy", json.dumps(release.session_policy(ACCOUNT, "prepare")))
         self.assertNotIn("s3:PutBucketPolicy", json.dumps(write))
         self.assertNotIn("s3:PutObjectAcl", json.dumps(read))
-        self.assertEqual([s for s in write if s["Action"] == "s3:DeleteObject"], [{"Effect": "Allow", "Action": "s3:DeleteObject", "Resource": runtime_versions}])
+        self.assertEqual([s for s in write if s["Action"] == "s3:DeleteObject"], [{"Effect": "Allow", "Action": "s3:DeleteObject", "Resource": [runtime_versions, manifests]}])
         self.assertNotIn("s3:DeleteObject", json.dumps(read))
         writable = {resource for s in write if "s3:PutObject" in ([s["Action"]] if isinstance(s["Action"], str) else s["Action"]) for resource in ([s["Resource"]] if isinstance(s["Resource"], str) else s["Resource"])}
         self.assertEqual(writable, {runtime, runtime_versions, shared})
@@ -66,7 +72,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertNotIn("autoscaling:", json.dumps(read))
         self.assertEqual([s for s in write if s["Resource"] == bucket + "/*"], [{"Effect": "Allow", "Action": "s3:GetObjectAcl", "Resource": bucket + "/*"}])
         self.assertEqual([s for s in write if s["Resource"] == prefix], [{"Effect": "Allow", "Action": "s3:GetObject", "Resource": prefix}])
-        self.assertEqual([s for s in write if "autoscaling:" in json.dumps(s["Action"])], [{"Effect": "Allow", "Action": "autoscaling:Describe*", "Resource": "*", "Condition": {"StringEquals": {"aws:RequestedRegion": "eu-south-1"}}}])
+        self.assertEqual([s for s in write if "autoscaling:" in json.dumps(s["Action"])], [{"Effect": "Allow", "Action": ["elasticbeanstalk:DescribeEnvironments", "elasticbeanstalk:DescribeApplicationVersions", "autoscaling:Describe*"], "Resource": "*", "Condition": {"StringEquals": {"aws:RequestedRegion": "eu-south-1"}}}])
 
     def test_inspection_is_read_only_on_exact_failed_release_objects(self):
         bucket = f"arn:aws:s3:::elasticbeanstalk-eu-south-1-{ACCOUNT}"
