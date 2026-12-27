@@ -22,11 +22,12 @@ ENVIRONMENT_ID = "e-txg8dvx6mf"
 HEALTH_ORIGIN = "https://d1twz79fzyu4lb.cloudfront.net"
 PREFIX = "travelwaste-backend/releases/"
 RUNTIME_PREFIX = f"resources/environments/{ENVIRONMENT_ID}/_runtime/_embedded_extensions/{APPLICATION}/"
+SHARED_RUNTIME_PREFIX = f"resources/_runtime/_embedded_extensions/{APPLICATION}/"
 RUNTIME_VERSIONS_PREFIX = f"resources/environments/{ENVIRONMENT_ID}/_runtime/_versions/{APPLICATION}/tw-"
 ROLE_PATTERN = r"arn:aws:iam::([0-9]{12}):role/TravelWaste-GitHub-Backend"
 VERSION_PATTERN = r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}"
-FIRST_RELEASE_BASE = "d06e84be91f9332522846d7914d6a7e2736ff8d0"
-FIRST_RELEASE_TITLE = "Owner-approved TravelWaste deploy with temporary S3 diagnostics"
+FIRST_RELEASE_BASE = "5133f1edfaa15af6b883e5effa634586a4af01f1"
+FIRST_RELEASE_TITLE = "Owner-approved TravelWaste deploy with verified shared extension permissions"
 FIRST_RELEASE_VERSION = "tw-710b9b100663-52082826126-1"
 INSPECT_LABEL = "tw-710b9b100663-52082826126-1"
 INSPECT_START = "2026-12-27T08:40:00Z"
@@ -75,12 +76,17 @@ def session_policy(account: str, mode: str) -> dict:
             # CopyObject needs destination writes; ACL changes remain confined to
             # the two owner-approved runtime prefixes for this application/environment.
             {"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "s3:PutObjectAcl"], "Resource": [bucket + "/" + RUNTIME_PREFIX + "*", bucket + "/" + RUNTIME_VERSIONS_PREFIX + "*"]},
+            # CloudTrail recorded GetObject/HeadObject probes and a denied PutObject
+            # on the separate shared TravelWaste extension cache. Read/write only.
+            {"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject"], "Resource": bucket + "/" + SHARED_RUNTIME_PREFIX + "*"},
             # AWS rejected cleanup of a generated runtime version; allow only
             # the owner-approved tw-* version objects, never source ZIPs or extensions.
             {"Effect": "Allow", "Action": "s3:DeleteObject", "Resource": bucket + "/" + RUNTIME_VERSIONS_PREFIX + "*"},
             {"Effect": "Allow", "Action": "autoscaling:Describe*", "Resource": "*", "Condition": region_check},
-            # UpdateEnvironment explicitly requires GetTemplate on the environment stack.
-            {"Effect": "Allow", "Action": ["cloudformation:GetTemplate", "cloudformation:DescribeStacks", "cloudformation:DescribeStackResources", "cloudformation:DescribeStackResource", "cloudformation:DescribeStackEvents", "cloudformation:ListStackResources"],
+            # Compact the DescribeStack reads to stay below STS 2048 characters.
+            # The IAM role still grants only the explicitly approved Describe actions
+            # and this session is restricted to the exact environment stack ARN.
+            {"Effect": "Allow", "Action": ["cloudformation:GetTemplate", "cloudformation:DescribeStack*", "cloudformation:ListStackResources"],
              "Resource": f"arn:aws:cloudformation:{REGION}:{account}:stack/awseb-{ENVIRONMENT_ID}-stack/*"},
             {"Effect": "Allow", "Action": "elasticbeanstalk:UpdateEnvironment", "Resource": base + "environment/" + APPLICATION + "/" + ENVIRONMENT,
              "Condition": {"ArnLike": {"elasticbeanstalk:FromApplicationVersion": base + "applicationversion/" + APPLICATION + "/tw-*"}}},
