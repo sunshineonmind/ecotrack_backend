@@ -107,14 +107,14 @@ jobs:
 
   deploy:
     needs: [package, preflight]
-    # One owner-approved recovery attempt from the exact verified previous version.
+    # One owner-approved controlled attempt from the exact verified healthy previous version.
     # All other pushes and retries of this run are blocked.
     if: >-
       github.ref == 'refs/heads/main' &&
       ((github.event_name == 'push' &&
         github.run_attempt == 1 &&
-        github.event.before == 'd03d5f39638436122695a67d36b1bcae9f06072b' &&
-        startsWith(github.event.head_commit.message, 'Owner-approved TravelWaste deploy with verified manifest read and write')) ||
+        github.event.before == 'b8a864fcd9417e7c14f262790c8f3f6f00724819' &&
+        startsWith(github.event.head_commit.message, 'Owner-approved TravelWaste deploy with verified scaling permissions')) ||
        (github.event_name == 'workflow_dispatch' &&
         vars.AWS_BACKEND_RELEASE_ENABLED == 'true' &&
         inputs.operation == 'deploy'))
