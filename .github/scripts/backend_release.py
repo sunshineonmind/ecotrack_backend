@@ -25,9 +25,9 @@ RUNTIME_PREFIX = f"resources/environments/{ENVIRONMENT_ID}/_runtime/_embedded_ex
 RUNTIME_VERSIONS_PREFIX = f"resources/environments/{ENVIRONMENT_ID}/_runtime/_versions/{APPLICATION}/tw-"
 ROLE_PATTERN = r"arn:aws:iam::([0-9]{12}):role/TravelWaste-GitHub-Backend"
 VERSION_PATTERN = r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}"
-FIRST_RELEASE_BASE = "6d8fc813dcf3becac06bf2fbfbd44c7bcb4705dc"
-FIRST_RELEASE_TITLE = "Owner-approved controlled TravelWaste deploy with scoped runtime cleanup"
-FIRST_RELEASE_VERSION = "TravelWaste-version-8"
+FIRST_RELEASE_BASE = "d06e84be91f9332522846d7914d6a7e2736ff8d0"
+FIRST_RELEASE_TITLE = "Owner-approved TravelWaste deploy with temporary S3 diagnostics"
+FIRST_RELEASE_VERSION = "tw-710b9b100663-52082826126-1"
 INSPECT_LABEL = "tw-710b9b100663-52082826126-1"
 INSPECT_START = "2026-12-27T08:40:00Z"
 INSPECT_END = "2026-12-27T08:46:00Z"
@@ -221,23 +221,19 @@ def report_live_target() -> None:
 
 
 def target_ready_for_release(env: dict) -> bool:
-    if env.get("Status") != "Ready":
+    if env.get("Status") != "Ready" or env.get("Health") != "Green":
         return False
     if is_first_release():
-        # The owner authorized one retry only from the actual previous version,
-        # after a failed deployment left its metadata degraded while APIs worked.
-        return env.get("VersionLabel") == FIRST_RELEASE_VERSION and (
-            env.get("Health") == "Green" or
-            (env.get("Health") == "Red" and env.get("HealthStatus") == "Degraded")
-        )
-    return env.get("Health") == "Green"
+        # Diagnostic retry only from the manually verified healthy release.
+        return env.get("VersionLabel") == FIRST_RELEASE_VERSION
+    return True
 
 
 def check_target() -> tuple[str, str, dict]:
     account = account_from_role()
     require(aws("sts", "get-caller-identity").get("Account") == account, "AWS account does not match the repository role.")
     env = get_environment()
-    require(target_ready_for_release(env), "Production is not Ready/Green or the exact owner-approved recovery state.")
+    require(target_ready_for_release(env), "Production is not Ready/Green or its version does not match the approved diagnostic baseline.")
     previous = get_version(env["VersionLabel"])
     source = previous.get("SourceBundle", {})
     require(source.get("S3Bucket") and source.get("S3Key"), "No source bundle is registered for the current version; inspect rollback availability.")
@@ -246,8 +242,6 @@ def check_target() -> tuple[str, str, dict]:
     require(location.get("LocationConstraint") == REGION, "Elastic Beanstalk storage bucket is not in the expected region.")
     check_health()
     summary(f"AWS account and environment verified: {ENVIRONMENT} | Ready | {env.get('Health')}.")
-    if env.get("Health") != "Green":
-        summary("One-time owner-approved recovery from verified Red/Degraded state; both API health checks passed.")
     summary("Existing version: " + env["VersionLabel"] + ". Source bundle registered; standard regional bucket verified.")
     summary("Public API and database health: OK.")
     return account, bucket, env
@@ -375,7 +369,7 @@ def prepare(bundle: Path) -> str:
     prior = old["VersionLabel"]
     if is_first_release():
         require(prior == FIRST_RELEASE_VERSION, "First release is authorized only from the previously verified production version.")
-        summary("First controlled release: owner confirmed there are no operational DB data to preserve. No snapshot was verified or created.")
+        summary("Controlled diagnostic redeployment of the same application source: owner previously confirmed there are no operational DB data to preserve. No snapshot was verified or created.")
     if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
         require(os.environ.get("EXPECTED_VERSION") == prior, "Current production version changed or was not confirmed.")
     label = release_label(sha)
@@ -407,9 +401,7 @@ def publish(bundle: Path, prior: str) -> None:
     # Guard against a concurrent manual deployment outside GitHub Actions.
     current = get_environment()
     require(target_ready_for_release(current) and current.get("VersionLabel") == prior, "Production changed during upload; no environment update performed.")
-    if current.get("Health") != "Green":
-        # Reconfirm operational health immediately before the exceptional update.
-        check_health()
+    check_health()
     try:
         accepted = aws("elasticbeanstalk", "update-environment", "--environment-id", ENVIRONMENT_ID, "--version-label", label)
         summary(f"UpdateEnvironment accepted; reported status: {accepted.get('Status', 'not reported')}.")

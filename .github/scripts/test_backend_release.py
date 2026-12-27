@@ -169,24 +169,23 @@ class ReleaseTests(unittest.TestCase):
             with self.subTest(key=key), patch.dict(os.environ, dict(env, **{key: "different"}), clear=True), self.assertRaises(RuntimeError):
                 release.check_release_gate()
 
-    def test_degraded_recovery_only_for_exact_first_attempt_and_current_version(self):
-        degraded = dict(OLD, Health="Red", HealthStatus="Degraded")
+    def test_diagnostic_release_requires_exact_healthy_current_version_and_first_attempt(self):
+        healthy = dict(OLD, VersionLabel=release.FIRST_RELEASE_VERSION)
         env = dict(GATE, GITHUB_EVENT_NAME="push", EVENT_BEFORE=release.FIRST_RELEASE_BASE, HEAD_COMMIT_MESSAGE=release.FIRST_RELEASE_TITLE)
         with patch.dict(os.environ, env, clear=True):
-            self.assertTrue(release.target_ready_for_release(degraded))
-            for change in ({"Status": "Updating"}, {"VersionLabel": "other"}, {"HealthStatus": "Severe"}, {"Health": "Yellow"}):
-                self.assertFalse(release.target_ready_for_release(dict(degraded, **change)))
+            self.assertTrue(release.target_ready_for_release(healthy))
+            for change in ({"Status": "Updating"}, {"VersionLabel": "other"}, {"Health": "Red", "HealthStatus": "Degraded"}, {"Health": "Yellow"}):
+                self.assertFalse(release.target_ready_for_release(dict(healthy, **change)))
         with patch.dict(os.environ, GATE, clear=True):
-            self.assertFalse(release.target_ready_for_release(degraded))
+            self.assertFalse(release.target_ready_for_release(dict(healthy, Health="Red", HealthStatus="Degraded")))
         with patch.dict(os.environ, dict(env, GITHUB_RUN_ATTEMPT="2"), clear=True):
-            self.assertFalse(release.target_ready_for_release(degraded))
             with self.assertRaises(RuntimeError):
                 release.check_release_gate()
 
-    def test_degraded_recovery_requires_live_api_health_before_upload(self):
-        degraded = dict(OLD, Health="Red", HealthStatus="Degraded")
+    def test_diagnostic_release_requires_live_api_health_before_upload(self):
+        healthy = dict(OLD, VersionLabel=release.FIRST_RELEASE_VERSION)
         env = dict(GATE, GITHUB_EVENT_NAME="push", EVENT_BEFORE=release.FIRST_RELEASE_BASE, HEAD_COMMIT_MESSAGE=release.FIRST_RELEASE_TITLE)
-        with patch.dict(os.environ, env, clear=True), patch.object(release, "check_bundle"), patch.object(release, "get_environment", return_value=degraded), patch.object(release, "get_version", return_value={"SourceBundle": {"S3Bucket": "bucket", "S3Key": "key"}}), patch.object(release, "aws", side_effect=[{"Account": ACCOUNT}, {"LocationConstraint": release.REGION}]) as aws, patch.object(release, "check_health", side_effect=RuntimeError("unhealthy")), self.assertRaises(RuntimeError):
+        with patch.dict(os.environ, env, clear=True), patch.object(release, "check_bundle"), patch.object(release, "get_environment", return_value=healthy), patch.object(release, "get_version", return_value={"SourceBundle": {"S3Bucket": "bucket", "S3Key": "key"}}), patch.object(release, "aws", side_effect=[{"Account": ACCOUNT}, {"LocationConstraint": release.REGION}]) as aws, patch.object(release, "check_health", side_effect=RuntimeError("unhealthy")), self.assertRaises(RuntimeError):
             release.prepare(Path("bundle.zip"))
         self.assertEqual(aws.call_count, 2)
 
@@ -257,7 +256,7 @@ class ReleaseTests(unittest.TestCase):
                 release.check_bundle(bundle)
 
     def test_release_only_updates_expected_env_version(self):
-        with patch.dict(os.environ, GATE, clear=True), patch.object(release, "check_bundle"), patch.object(release, "check_target", return_value=(ACCOUNT, release.artifact_bucket(ACCOUNT), OLD)), patch.object(release, "get_environment", return_value=OLD), patch.object(release, "aws") as aws, patch.object(release, "verify_uploaded_bundle"), patch.object(release, "verify_registered_version"), patch.object(release, "wait_for_deployment"), patch.object(release, "summary"):
+        with patch.dict(os.environ, GATE, clear=True), patch.object(release, "check_bundle"), patch.object(release, "check_target", return_value=(ACCOUNT, release.artifact_bucket(ACCOUNT), OLD)), patch.object(release, "get_environment", return_value=OLD), patch.object(release, "aws") as aws, patch.object(release, "verify_uploaded_bundle"), patch.object(release, "verify_registered_version"), patch.object(release, "wait_for_deployment"), patch.object(release, "check_health"), patch.object(release, "summary"):
             prior = release.prepare(Path("bundle.zip"))
             release.publish(Path("bundle.zip"), prior)
             calls = [call.args for call in aws.call_args_list]
@@ -276,7 +275,7 @@ class ReleaseTests(unittest.TestCase):
             release.publish(Path("bundle.zip"), prior)
         self.assertEqual(environment.call_count, 2)
         self.assertEqual(aws.call_count, 3)
-        health.assert_called_once()
+        self.assertEqual(health.call_count, 2)
         wait.assert_not_called()
         summary.assert_any_call("Previous version remains current; API and DB OK after rejected update.")
 
