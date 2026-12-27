@@ -170,44 +170,44 @@ class ReleaseTests(unittest.TestCase):
             with self.subTest(name=name), patch.dict(os.environ, dict(GATE, **{name: "wrong"}), clear=True), self.assertRaises(RuntimeError):
                 release.check_release_gate()
 
-    def test_unrelated_push_always_blocked(self):
-        with patch.dict(os.environ, dict(GATE, GITHUB_EVENT_NAME="push"), clear=True), self.assertRaises(RuntimeError):
-            release.check_release_gate()
-        with patch.dict(os.environ, dict(GATE, GITHUB_EVENT_NAME="push", AUTO_DEPLOY="true"), clear=True), self.assertRaises(RuntimeError):
-            release.check_release_gate()
-
-    def test_first_release_only_on_exact_approved_merge(self):
-        env = dict(GATE, GITHUB_EVENT_NAME="push", EVENT_BEFORE=release.FIRST_RELEASE_BASE,
-                   HEAD_COMMIT_MESSAGE=release.FIRST_RELEASE_TITLE + "\n\nApproved first release.")
+    def test_push_gate(self):
+        env = dict(GATE, GITHUB_EVENT_NAME="push", AUTO_DEPLOY="true")
         env.pop("RELEASE_ENABLED")
         env.pop("BACKUP_CONFIRMED")
         with patch.dict(os.environ, env, clear=True):
-            self.assertTrue(release.is_first_release())
             self.assertEqual(release.check_release_gate(), SHA)
-        for key in ("EVENT_BEFORE", "HEAD_COMMIT_MESSAGE", "GITHUB_REF"):
-            with self.subTest(key=key), patch.dict(os.environ, dict(env, **{key: "different"}), clear=True), self.assertRaises(RuntimeError):
+        for key, value in (("GITHUB_REF", "refs/heads/feature"), ("GITHUB_RUN_ATTEMPT", "2"), ("AUTO_DEPLOY", "false"), ("GITHUB_EVENT_NAME", "pull_request")):
+            with self.subTest(key=key), patch.dict(os.environ, dict(env, **{key: value}), clear=True), self.assertRaises(RuntimeError):
                 release.check_release_gate()
 
-    def test_diagnostic_release_requires_exact_current_version_and_first_attempt(self):
-        healthy = dict(OLD, VersionLabel=release.FIRST_RELEASE_VERSION)
-        env = dict(GATE, GITHUB_EVENT_NAME="push", EVENT_BEFORE=release.FIRST_RELEASE_BASE, HEAD_COMMIT_MESSAGE=release.FIRST_RELEASE_TITLE)
-        with patch.dict(os.environ, env, clear=True):
-            self.assertTrue(release.target_ready_for_release(healthy))
-            self.assertFalse(release.target_ready_for_release(dict(healthy, Health="Red", HealthStatus="Degraded")))
-            for change in ({"Status": "Updating"}, {"VersionLabel": "other"}, {"Health": "Red", "HealthStatus": "Severe"}, {"Health": "Yellow"}):
-                self.assertFalse(release.target_ready_for_release(dict(healthy, **change)))
-        with patch.dict(os.environ, GATE, clear=True):
-            self.assertFalse(release.target_ready_for_release(dict(healthy, Health="Red", HealthStatus="Degraded")))
-        with patch.dict(os.environ, dict(env, GITHUB_RUN_ATTEMPT="2"), clear=True):
-            with self.assertRaises(RuntimeError):
-                release.check_release_gate()
+    def test_automatic_requires_healthy_environment(self):
+        self.assertTrue(release.target_ready_for_release(OLD))
+        for change in ({"Status": "Updating"}, {"Health": "Red", "HealthStatus": "Degraded"}, {"Health": "Yellow"}):
+            self.assertFalse(release.target_ready_for_release(dict(OLD, **change)))
 
-    def test_diagnostic_release_requires_live_api_health_before_upload(self):
-        healthy = dict(OLD, VersionLabel=release.FIRST_RELEASE_VERSION)
-        env = dict(GATE, GITHUB_EVENT_NAME="push", EVENT_BEFORE=release.FIRST_RELEASE_BASE, HEAD_COMMIT_MESSAGE=release.FIRST_RELEASE_TITLE)
-        with patch.dict(os.environ, env, clear=True), patch.object(release, "check_bundle"), patch.object(release, "get_environment", return_value=healthy), patch.object(release, "get_version", return_value={"SourceBundle": {"S3Bucket": "bucket", "S3Key": "key"}}), patch.object(release, "aws", side_effect=[{"Account": ACCOUNT}, {"LocationConstraint": release.REGION}]) as aws, patch.object(release, "check_health", side_effect=RuntimeError("unhealthy")), self.assertRaises(RuntimeError):
+    def test_automatic_requires_live_api_health_before_upload(self):
+        env = dict(GATE, GITHUB_EVENT_NAME="push", AUTO_DEPLOY="true")
+        with patch.dict(os.environ, env, clear=True), patch.object(release, "check_bundle"), patch.object(release, "get_environment", return_value=OLD), patch.object(release, "get_version", return_value={"SourceBundle": {"S3Bucket": "bucket", "S3Key": "key"}}), patch.object(release, "aws", side_effect=[{"Account": ACCOUNT}, {"LocationConstraint": release.REGION}]) as aws, patch.object(release, "check_health", side_effect=RuntimeError("unhealthy")), self.assertRaises(RuntimeError):
             release.prepare(Path("bundle.zip"))
         self.assertEqual(aws.call_count, 2)
+
+    def test_automatic_compares_actual_live_commit_and_blocks_sensitive_changes(self):
+        old_sha = "b" * 40
+        prior = "tw-" + old_sha[:12] + "-123-1"
+        metadata = {"Description": "GitHub commit " + old_sha, "SourceBundle": {"S3Bucket": release.artifact_bucket(ACCOUNT), "S3Key": release.PREFIX + prior + ".zip"}}
+        def output(changed):
+            return [subprocess.CompletedProcess([], 0, stdout=SHA + "\n"), subprocess.CompletedProcess([], 0, stdout=""), subprocess.CompletedProcess([], 0, stdout=changed)]
+        with patch.object(release, "get_version", return_value=metadata), patch.object(release.subprocess, "run", side_effect=output("src/routes/example.ts\0.github/workflows/backend-delivery.yml\0")) as run:
+            release.verify_automatic_source(prior, SHA, ACCOUNT)
+            self.assertEqual(run.call_args_list[1].args[0], ["git", "merge-base", "--is-ancestor", old_sha, SHA])
+            self.assertEqual(run.call_args_list[2].args[0], ["git", "diff", "--name-only", "--no-renames", "-z", old_sha, SHA, "--"])
+        for path in ("sql/004.sql", "src/scripts/runMigration.ts", "src/config/database.ts", "package-lock.json", ".platform/hooks/predeploy/new.sh", "tsconfig.json"):
+            with self.subTest(path=path), patch.object(release, "get_version", return_value=metadata), patch.object(release.subprocess, "run", side_effect=output(path + "\0")), self.assertRaisesRegex(RuntimeError, "Manual release required"):
+                release.verify_automatic_source(prior, SHA, ACCOUNT)
+        with patch.object(release, "get_version", return_value=metadata), patch.object(release.subprocess, "run", side_effect=[subprocess.CompletedProcess([], 0, stdout=SHA), subprocess.CalledProcessError(1, ["git"])]), self.assertRaisesRegex(RuntimeError, "not an ancestor"):
+            release.verify_automatic_source(prior, SHA, ACCOUNT)
+        with patch.object(release, "get_version", return_value=dict(metadata, Description="unknown")), self.assertRaisesRegex(RuntimeError, "Live source commit"):
+            release.verify_automatic_source(prior, SHA, ACCOUNT)
 
     def test_failed_release_diagnoses_persistent_previous_version_without_redeploying(self):
         with patch.object(release, "get_environment", return_value=OLD) as environment, patch.object(release, "report_live_target") as report, patch.object(release.time, "sleep"), patch.object(release, "summary"), self.assertRaises(RuntimeError):
@@ -215,13 +215,14 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(environment.call_count, 10)
         report.assert_called_once()
 
-    def test_first_release_stops_if_production_version_changed(self):
-        env = dict(GATE, GITHUB_EVENT_NAME="push", EVENT_BEFORE=release.FIRST_RELEASE_BASE, HEAD_COMMIT_MESSAGE=release.FIRST_RELEASE_TITLE)
-        env.pop("RELEASE_ENABLED")
-        env.pop("BACKUP_CONFIRMED")
-        with patch.dict(os.environ, env, clear=True), patch.object(release, "check_bundle"), patch.object(release, "check_target", return_value=(ACCOUNT, release.artifact_bucket(ACCOUNT), dict(OLD, VersionLabel="other"))), patch.object(release, "aws") as aws, self.assertRaises(RuntimeError):
-            release.prepare(Path("bundle.zip"))
-        aws.assert_not_called()
+    def test_automatic_source_guard_blocks_upload_and_update(self):
+        env = dict(GATE, GITHUB_EVENT_NAME="push", AUTO_DEPLOY="true")
+        with patch.dict(os.environ, env, clear=True), patch.object(release, "check_bundle"), patch.object(release, "check_target", return_value=(ACCOUNT, release.artifact_bucket(ACCOUNT), OLD)), patch.object(release, "verify_automatic_source", side_effect=RuntimeError("Manual release required")), patch.object(release, "aws") as aws:
+            with self.assertRaises(RuntimeError):
+                release.prepare(Path("bundle.zip"))
+            with self.assertRaises(RuntimeError):
+                release.publish(Path("bundle.zip"), OLD["VersionLabel"])
+            aws.assert_not_called()
 
     def test_wrong_environment_is_rejected(self):
         with patch.object(release, "aws", return_value={"Environments": [dict(OLD, EnvironmentId="wrong")]}), self.assertRaises(RuntimeError):
@@ -240,10 +241,27 @@ class ReleaseTests(unittest.TestCase):
                 for name in members:
                     archive.writestr(name, "test fixture")
             bundle.with_suffix(".sha256").write_text(hashlib.sha256(bundle.read_bytes()).hexdigest())
-            release.check_bundle(bundle)
+            release.check_bundle(bundle, automatic=False)
             bundle.with_suffix(".sha256").write_text("wrong")
             with self.assertRaises(RuntimeError):
-                release.check_bundle(bundle)
+                release.check_bundle(bundle, automatic=False)
+
+    def test_automatic_bundle_excludes_all_migration_and_hook_files(self):
+        with tempfile.TemporaryDirectory() as root:
+            bundle = Path(root) / "bundle.zip"
+            base = ["package.json", "package-lock.json", "dist/server.js", "certs/global-bundle.pem", ".platform/hooks/predeploy/"]
+            def write(members):
+                with zipfile.ZipFile(bundle, "w") as archive:
+                    for name in members:
+                        archive.writestr(name, "test fixture")
+                bundle.with_suffix(".sha256").write_text(hashlib.sha256(bundle.read_bytes()).hexdigest())
+            write(base)
+            release.check_bundle(bundle, automatic=True)
+            for path in ("sql/001.sql", "dist/scripts/runMigration.js", ".platform/hooks/predeploy/01_run_migration.sh", ".platform/confighooks/postdeploy/other.sh"):
+                with self.subTest(path=path):
+                    write(base + [path])
+                    with self.assertRaisesRegex(RuntimeError, "Automatic ZIP"):
+                        release.check_bundle(bundle, automatic=True)
 
     def test_stored_bundle_mismatch_blocks_release(self):
         with tempfile.TemporaryDirectory() as root:
@@ -273,7 +291,7 @@ class ReleaseTests(unittest.TestCase):
                     archive.writestr(name, "test fixture")
             bundle.with_suffix(".sha256").write_text(hashlib.sha256(bundle.read_bytes()).hexdigest())
             with self.assertRaises(RuntimeError):
-                release.check_bundle(bundle)
+                release.check_bundle(bundle, automatic=False)
 
     def test_release_only_updates_expected_env_version(self):
         with patch.dict(os.environ, GATE, clear=True), patch.object(release, "check_bundle"), patch.object(release, "check_target", return_value=(ACCOUNT, release.artifact_bucket(ACCOUNT), OLD)), patch.object(release, "get_environment", return_value=OLD), patch.object(release, "aws") as aws, patch.object(release, "verify_uploaded_bundle"), patch.object(release, "verify_registered_version"), patch.object(release, "wait_for_deployment"), patch.object(release, "suspended_scaling_processes", return_value=frozenset()), patch.object(release, "check_health"), patch.object(release, "summary"):
