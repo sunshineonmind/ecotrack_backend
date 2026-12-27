@@ -72,7 +72,7 @@ jobs:
 
   preflight:
     needs: package
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && !(github.event_name == 'push' && github.event.before == '710b9b10066343134c59c122971495b2e088edc3' && startsWith(github.event.head_commit.message, 'Read-only diagnostics for failed TravelWaste runtime cleanup release'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -246,3 +246,36 @@ jobs:
           ROLE_ARN: ${{ secrets.AWS_BACKEND_ROLE_ARN }}
           AWS_PAGER: ''
         run: python3 .github/scripts/backend_release.py events
+
+  inspect-failed-release:
+    needs: package
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push' && github.event.before == '710b9b10066343134c59c122971495b2e088edc3' && startsWith(github.event.head_commit.message, 'Read-only diagnostics for failed TravelWaste runtime cleanup release')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Build exact read-only inspection policy
+        id: policy
+        env:
+          ROLE_ARN: ${{ secrets.AWS_BACKEND_ROLE_ARN }}
+        run: python3 .github/scripts/backend_release.py policy inspect
+      - name: Obtain read-only inspection credentials
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ secrets.AWS_BACKEND_ROLE_ARN }}
+          aws-region: eu-south-1
+          role-session-name: tw-backend-inspection-${{ github.run_id }}
+          mask-aws-account-id: true
+          output-credentials: false
+          inline-session-policy: ${{ steps.policy.outputs.session_policy }}
+          retry-max-attempts: 3
+      - name: Inspect exact failed release, events and object metadata
+        env:
+          ROLE_ARN: ${{ secrets.AWS_BACKEND_ROLE_ARN }}
+          AWS_PAGER: ''
+        run: python3 .github/scripts/backend_release.py inspect
