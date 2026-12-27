@@ -71,6 +71,8 @@ test("storage API persists rules and stacks, audits existing violations, and rej
     await req("/storage/rules/"+rule.id,"PUT",{...rule,active:true});
     const history=await req("/storage/rules/"+rule.id+"/history");
     assert.equal(history.length,2);
+    assert.equal(history[0].snapshot.name,config.rules.find(r=>r.id===rule.id).name);
+    assert.equal(history[0].snapshot.active,true);
     state=await req(path);
     assert.equal(state.violations.filter(v=>v.severity==="block").length,1);
     assert.ok((await req("/storage/audit")).some(m=>m.id===map.id));
@@ -92,7 +94,16 @@ test("storage API persists rules and stacks, audits existing violations, and rej
     state=await req(path+"/snapshots","POST",{revision:state.revision},true,201);
     assert.equal(state.snapshots.length,1);
     assert.equal(state.status,"ACTIVE");
-    assert.ok((await req(path+"/history")).every(e=>e.actor==="ci-admin"));
+    const snapshot=await req(path+"/snapshots/"+state.snapshots[0].id);
+    assert.ok(Array.isArray(snapshot.snapshot.bags));
+    assert.equal(snapshot.snapshot.bags.length,3);
+    assert.equal(snapshot.snapshot.grid.cols,12);
+    const events=await req(path+"/history");
+    assert.ok(events.every(e=>e.actor==="ci-admin"));
+    const added=events.find(e=>e.action==="add"&&e.afterBag?.code==="BAG-6");
+    assert.ok(added,"Layout history must expose JSON objects, not strings");
+    assert.equal(added.beforeBag,null);
+    assert.equal(added.afterBag.positionZ,1);
     await req("/resources/OPERATOR","POST",{kind:"OPERATOR",name:"Synthetic operator",active:true},true,201);
     const invoice=await req("/invoices","POST",{practiceId:practice.id,number:"CI-"+suffix,invoiceDate:"2026-01-01",total:"100.00",status:"DRAFT"},true,201);
     await req("/invoices/"+invoice.id+"/status","PATCH",{status:"REGISTERED"});
