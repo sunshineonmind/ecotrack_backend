@@ -26,8 +26,8 @@ SHARED_RUNTIME_PREFIX = f"resources/_runtime/_embedded_extensions/{APPLICATION}/
 RUNTIME_VERSIONS_PREFIX = f"resources/environments/{ENVIRONMENT_ID}/_runtime/_versions/{APPLICATION}/tw-"
 ROLE_PATTERN = r"arn:aws:iam::([0-9]{12}):role/TravelWaste-GitHub-Backend"
 VERSION_PATTERN = r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}"
-FIRST_RELEASE_BASE = "5133f1edfaa15af6b883e5effa634586a4af01f1"
-FIRST_RELEASE_TITLE = "Owner-approved TravelWaste deploy with verified shared extension permissions"
+FIRST_RELEASE_BASE = "0109d60eac5ebbb98954e530c88b6c65d1932eaa"
+FIRST_RELEASE_TITLE = "Owner-approved TravelWaste deploy with verified bucket policy read"
 FIRST_RELEASE_VERSION = "tw-710b9b100663-52082826126-1"
 INSPECT_LABEL = "tw-710b9b100663-52082826126-1"
 INSPECT_START = "2026-12-27T08:40:00Z"
@@ -57,7 +57,7 @@ def session_policy(account: str, mode: str) -> dict:
     region_check = {"StringEquals": {"aws:RequestedRegion": REGION}}
     statements = [
         {"Effect": "Allow", "Action": ["elasticbeanstalk:DescribeEnvironments", "elasticbeanstalk:DescribeApplicationVersions"], "Resource": "*", "Condition": region_check},
-        {"Effect": "Allow", "Action": ["s3:GetBucketLocation", "s3:ListBucket"] if write else "s3:GetBucketLocation", "Resource": bucket},
+        {"Effect": "Allow", "Action": ["s3:GetBucketLocation", "s3:ListBucket", "s3:GetBucketPolicy"] if mode == "release" else ["s3:GetBucketLocation", "s3:ListBucket"] if write else "s3:GetBucketLocation", "Resource": bucket},
     ]
     if not write:
         statements.append({"Effect": "Allow", "Action": "elasticbeanstalk:DescribeEvents", "Resource": [base + "application/" + APPLICATION, base + "environment/" + APPLICATION + "/" + ENVIRONMENT]})
