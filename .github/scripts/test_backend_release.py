@@ -37,10 +37,14 @@ class ReleaseTests(unittest.TestCase):
         bucket = f"arn:aws:s3:::elasticbeanstalk-eu-south-1-{ACCOUNT}"
         runtime = bucket + "/resources/environments/e-txg8dvx6mf/_runtime/_embedded_extensions/TravelWaste/*"
         runtime_versions = bucket + "/resources/environments/e-txg8dvx6mf/_runtime/_versions/TravelWaste/tw-*"
+        shared = bucket + "/resources/_runtime/_embedded_extensions/TravelWaste/*"
         read = release.session_policy(ACCOUNT, "read")["Statement"]
         write = release.session_policy(ACCOUNT, "release")["Statement"]
         self.assertNotIn(runtime, json.dumps(read))
         self.assertNotIn(runtime_versions, json.dumps(read))
+        self.assertNotIn(shared, json.dumps(read))
+        self.assertNotIn(shared, json.dumps(release.session_policy(ACCOUNT, "prepare")))
+        self.assertEqual([s for s in write if s["Resource"] == shared], [{"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject"], "Resource": shared}])
         self.assertEqual([s for s in write if "s3:PutObjectAcl" in ([s["Action"]] if isinstance(s["Action"], str) else s["Action"])], [{"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "s3:PutObjectAcl"], "Resource": [runtime, runtime_versions]}])
         self.assertEqual([s for s in write if s["Resource"] == bucket], [{"Effect": "Allow", "Action": ["s3:GetBucketLocation", "s3:ListBucket"], "Resource": bucket}])
         self.assertNotIn("s3:ListBucket", json.dumps(read))
@@ -48,7 +52,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual([s for s in write if s["Action"] == "s3:DeleteObject"], [{"Effect": "Allow", "Action": "s3:DeleteObject", "Resource": runtime_versions}])
         self.assertNotIn("s3:DeleteObject", json.dumps(read))
         writable = {resource for s in write if "s3:PutObject" in ([s["Action"]] if isinstance(s["Action"], str) else s["Action"]) for resource in ([s["Resource"]] if isinstance(s["Resource"], str) else s["Resource"])}
-        self.assertEqual(writable, {runtime, runtime_versions})
+        self.assertEqual(writable, {runtime, runtime_versions, shared})
 
     def test_bucket_acl_read_and_regional_autoscaling_are_exactly_scoped(self):
         bucket = f"arn:aws:s3:::elasticbeanstalk-eu-south-1-{ACCOUNT}"
@@ -124,7 +128,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_stack_access_is_release_only_and_read_only(self):
         stack = f"arn:aws:cloudformation:eu-south-1:{ACCOUNT}:stack/awseb-e-txg8dvx6mf-stack/*"
-        expected = ["cloudformation:GetTemplate", "cloudformation:DescribeStacks", "cloudformation:DescribeStackResources", "cloudformation:DescribeStackResource", "cloudformation:DescribeStackEvents", "cloudformation:ListStackResources"]
+        expected = ["cloudformation:GetTemplate", "cloudformation:DescribeStack*", "cloudformation:ListStackResources"]
         read = release.session_policy(ACCOUNT, "read")["Statement"]
         write = release.session_policy(ACCOUNT, "release")["Statement"]
         self.assertNotIn("cloudformation:", json.dumps(read))
