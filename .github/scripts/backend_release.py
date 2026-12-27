@@ -23,11 +23,12 @@ HEALTH_ORIGIN = "https://d1twz79fzyu4lb.cloudfront.net"
 PREFIX = "travelwaste-backend/releases/"
 RUNTIME_PREFIX = f"resources/environments/{ENVIRONMENT_ID}/_runtime/_embedded_extensions/{APPLICATION}/"
 SHARED_RUNTIME_PREFIX = f"resources/_runtime/_embedded_extensions/{APPLICATION}/"
+RUNTIME_MANIFEST_PREFIX = f"resources/environments/{ENVIRONMENT_ID}/_runtime/versions/manifest_"
 RUNTIME_VERSIONS_PREFIX = f"resources/environments/{ENVIRONMENT_ID}/_runtime/_versions/{APPLICATION}/tw-"
 ROLE_PATTERN = r"arn:aws:iam::([0-9]{12}):role/TravelWaste-GitHub-Backend"
 VERSION_PATTERN = r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}"
-FIRST_RELEASE_BASE = "0109d60eac5ebbb98954e530c88b6c65d1932eaa"
-FIRST_RELEASE_TITLE = "Owner-approved TravelWaste deploy with verified bucket policy read"
+FIRST_RELEASE_BASE = "3dd168d110f047046d24cc3357ac8367231b3577"
+FIRST_RELEASE_TITLE = "Owner-approved TravelWaste deploy with verified manifest cleanup"
 FIRST_RELEASE_VERSION = "tw-710b9b100663-52082826126-1"
 INSPECT_LABEL = "tw-710b9b100663-52082826126-1"
 INSPECT_START = "2026-12-27T08:40:00Z"
@@ -55,9 +56,11 @@ def session_policy(account: str, mode: str) -> dict:
     base = f"arn:aws:elasticbeanstalk:{REGION}:{account}:"
     bucket = f"arn:aws:s3:::{artifact_bucket(account)}"
     region_check = {"StringEquals": {"aws:RequestedRegion": REGION}}
+    # Release-only bucket metadata reads use a compact action pattern to fit STS.
+    # The reviewed role grants only GetBucketLocation/GetBucketPolicy on this bucket.
     statements = [
-        {"Effect": "Allow", "Action": ["elasticbeanstalk:DescribeEnvironments", "elasticbeanstalk:DescribeApplicationVersions"], "Resource": "*", "Condition": region_check},
-        {"Effect": "Allow", "Action": ["s3:GetBucketLocation", "s3:ListBucket", "s3:GetBucketPolicy"] if mode == "release" else ["s3:GetBucketLocation", "s3:ListBucket"] if write else "s3:GetBucketLocation", "Resource": bucket},
+        {"Effect": "Allow", "Action": ["elasticbeanstalk:DescribeEnvironments", "elasticbeanstalk:DescribeApplicationVersions"] + (["autoscaling:Describe*"] if mode == "release" else []), "Resource": "*", "Condition": region_check},
+        {"Effect": "Allow", "Action": ["s3:GetBucket*", "s3:ListBucket"] if mode == "release" else ["s3:GetBucketLocation", "s3:ListBucket"] if write else "s3:GetBucketLocation", "Resource": bucket},
     ]
     if not write:
         statements.append({"Effect": "Allow", "Action": "elasticbeanstalk:DescribeEvents", "Resource": [base + "application/" + APPLICATION, base + "environment/" + APPLICATION + "/" + ENVIRONMENT]})
@@ -79,10 +82,9 @@ def session_policy(account: str, mode: str) -> dict:
             # CloudTrail recorded GetObject/HeadObject probes and a denied PutObject
             # on the separate shared TravelWaste extension cache. Read/write only.
             {"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject"], "Resource": bucket + "/" + SHARED_RUNTIME_PREFIX + "*"},
-            # AWS rejected cleanup of a generated runtime version; allow only
-            # the owner-approved tw-* version objects, never source ZIPs or extensions.
-            {"Effect": "Allow", "Action": "s3:DeleteObject", "Resource": bucket + "/" + RUNTIME_VERSIONS_PREFIX + "*"},
-            {"Effect": "Allow", "Action": "autoscaling:Describe*", "Resource": "*", "Condition": region_check},
+            # CloudTrail confirmed cleanup of generated runtime versions and the
+            # distinct manifest prefix; never delete source ZIPs or extensions.
+            {"Effect": "Allow", "Action": "s3:DeleteObject", "Resource": [bucket + "/" + RUNTIME_VERSIONS_PREFIX + "*", bucket + "/" + RUNTIME_MANIFEST_PREFIX + "*"]},
             # Compact the DescribeStack reads to stay below STS 2048 characters.
             # The IAM role still grants only the explicitly approved Describe actions
             # and this session is restricted to the exact environment stack ARN.
