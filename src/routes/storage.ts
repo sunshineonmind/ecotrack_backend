@@ -4,7 +4,7 @@ import type { RowDataPacket, ResultSetHeader } from "mysql2/promise";
 import { requireAdmin,requirePermission,actor } from "../auth/identity";
 import { evaluate, newBlockingViolations, normalizeCode, type Bag, type RuleInput } from "../storage/engine";
 import { parseBag, parseCatalog, parsePosition, parseRule, parseGrid, parseImage, integer, InputError } from "../storage/validation";
-import { transaction, lockConfig, readConfig, readBags, readState, revision, type Connection } from "../storage/repository";
+import { transaction, lockConfig, readConfig, readBags, readState, revision, readJsonObject, type Connection } from "../storage/repository";
 
 class HttpError extends Error {
   constructor(public status:number,message:string,public details?:unknown) { super(message); }
@@ -77,7 +77,7 @@ configRouter.get("/rules/:id/history",route(async(req,res)=>{
   const id=paramId(req);
   res.json(await transaction(async conn=>{
     const [rows]=await conn.query<RowDataPacket[]>("SELECT version,snapshot,changed_by AS changedBy,changed_at AS changedAt FROM storage_rule_versions WHERE rule_id=? ORDER BY version DESC",[id]);
-    return rows;
+    return rows.map(row=>({...row,snapshot:readJsonObject(row.snapshot)}));
   }));
 }));
 configRouter.get("/audit",route(async(_req,res)=>{
