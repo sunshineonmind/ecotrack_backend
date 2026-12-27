@@ -61,6 +61,34 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual([s for s in write if s["Resource"] == prefix], [{"Effect": "Allow", "Action": "s3:GetObject", "Resource": prefix}])
         self.assertEqual([s for s in write if "autoscaling:" in json.dumps(s["Action"])], [{"Effect": "Allow", "Action": "autoscaling:Describe*", "Resource": "*", "Condition": {"StringEquals": {"aws:RequestedRegion": "eu-south-1"}}}])
 
+    def test_inspection_is_read_only_on_exact_failed_release_objects(self):
+        bucket = f"arn:aws:s3:::elasticbeanstalk-eu-south-1-{ACCOUNT}"
+        label = release.INSPECT_LABEL
+        data = release.session_policy(ACCOUNT, "inspect")
+        self.assertLessEqual(len(json.dumps(data, separators=(",", ":"))), 2048)
+        self.assertEqual([s for s in data["Statement"] if s["Action"] == "s3:GetObject"], [{"Effect": "Allow", "Action": "s3:GetObject", "Resource": [bucket + "/travelwaste-backend/releases/" + label + ".zip", bucket + "/resources/environments/e-txg8dvx6mf/_runtime/_versions/TravelWaste/" + label]}])
+        self.assertNotIn("s3:PutObject", json.dumps(data))
+        self.assertNotIn("s3:DeleteObject", json.dumps(data))
+        self.assertNotIn("elasticbeanstalk:UpdateEnvironment", json.dumps(data))
+        self.assertNotIn("elasticbeanstalk:CreateApplicationVersion", json.dumps(data))
+
+    def test_inspection_reads_only_expected_objects_and_window(self):
+        bucket = release.artifact_bucket(ACCOUNT)
+        label = release.INSPECT_LABEL
+        source_key = release.PREFIX + label + ".zip"
+        version = {"SourceBundle": {"S3Bucket": bucket, "S3Key": source_key}, "Status": "Unprocessed"}
+        events = {"Events": [{"EnvironmentName": release.ENVIRONMENT, "Severity": "INFO", "EventDate": "2026-12-27T08:41:58Z", "Message": "Environment update is starting."}]}
+        with patch.dict(os.environ, GATE, clear=True), patch.object(release, "get_version", return_value=version), patch.object(release, "report_live_target") as report, patch.object(release, "summary") as summary, patch.object(release, "aws", side_effect=[{"Account": ACCOUNT}, events, {"ContentLength": 100, "ServerSideEncryption": "AES256"}, subprocess.CalledProcessError(254, "head-object")]) as aws:
+            release.inspect_failed_release()
+        calls = [call.args for call in aws.call_args_list]
+        self.assertEqual([x[:2] for x in calls], [("sts", "get-caller-identity"), ("elasticbeanstalk", "describe-events"), ("s3api", "head-object"), ("s3api", "head-object")])
+        self.assertIn(release.INSPECT_START, calls[1])
+        self.assertIn(source_key, calls[2])
+        self.assertIn(release.RUNTIME_VERSIONS_PREFIX + label.removeprefix("tw-"), calls[3])
+        summary.assert_any_call("Source ZIP: present | size=100 | encryption=AES256.")
+        summary.assert_any_call("Generated runtime version: metadata unavailable (object absent or inaccessible).")
+        report.assert_called_once()
+
     def test_preparation_scope_cannot_modify_environment_or_runtime(self):
         data = release.session_policy(ACCOUNT, "prepare")
         policy = json.dumps(data, separators=(",", ":"))

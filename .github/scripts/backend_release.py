@@ -28,6 +28,9 @@ VERSION_PATTERN = r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}"
 FIRST_RELEASE_BASE = "6d8fc813dcf3becac06bf2fbfbd44c7bcb4705dc"
 FIRST_RELEASE_TITLE = "Owner-approved controlled TravelWaste deploy with scoped runtime cleanup"
 FIRST_RELEASE_VERSION = "TravelWaste-version-8"
+INSPECT_LABEL = "tw-710b9b100663-52082826126-1"
+INSPECT_START = "2026-12-27T08:40:00Z"
+INSPECT_END = "2026-12-27T08:46:00Z"
 
 
 def require(condition: bool, message: str) -> None:
@@ -46,8 +49,8 @@ def artifact_bucket(account: str) -> str:
 
 
 def session_policy(account: str, mode: str) -> dict:
-    require(mode in {"read", "prepare", "release"}, "Unknown policy mode.")
-    write = mode != "read"
+    require(mode in {"read", "prepare", "release", "inspect"}, "Unknown policy mode.")
+    write = mode in {"prepare", "release"}
     base = f"arn:aws:elasticbeanstalk:{REGION}:{account}:"
     bucket = f"arn:aws:s3:::{artifact_bucket(account)}"
     region_check = {"StringEquals": {"aws:RequestedRegion": REGION}}
@@ -57,6 +60,8 @@ def session_policy(account: str, mode: str) -> dict:
     ]
     if not write:
         statements.append({"Effect": "Allow", "Action": "elasticbeanstalk:DescribeEvents", "Resource": [base + "application/" + APPLICATION, base + "environment/" + APPLICATION + "/" + ENVIRONMENT]})
+    if mode == "inspect":
+        statements.append({"Effect": "Allow", "Action": "s3:GetObject", "Resource": [bucket + "/" + PREFIX + INSPECT_LABEL + ".zip", bucket + "/" + RUNTIME_VERSIONS_PREFIX + INSPECT_LABEL.removeprefix("tw-")]})
     if write:
         statements.extend([
             {"Effect": "Allow", "Action": ["s3:PutObject", "s3:GetObject"] if mode == "prepare" else "s3:GetObject", "Resource": bucket + "/" + PREFIX + "*"},
@@ -84,7 +89,7 @@ def session_policy(account: str, mode: str) -> dict:
 
 
 def write_policy(mode: str) -> None:
-    require(mode in {"read", "prepare", "release"}, "Unknown policy mode.")
+    require(mode in {"read", "prepare", "release", "inspect"}, "Unknown policy mode.")
     account = account_from_role()
     # The role's account is not a credential, but keep it out of public job logs.
     print(f"::add-mask::{account}", flush=True)
@@ -162,6 +167,36 @@ def report_recent_events() -> None:
         summary(f"{date} | {event['Severity']} | {msg[:1200]}")
         count += 1
     summary(f"Read-only event diagnostics complete: {count} matching warnings/errors.")
+
+
+def inspect_failed_release() -> None:
+    account = account_from_role()
+    require(aws("sts", "get-caller-identity").get("Account") == account, "AWS account does not match the repository role.")
+    bucket = artifact_bucket(account)
+    label = INSPECT_LABEL
+    version = get_version(label)
+    source = version.get("SourceBundle", {})
+    expected_source = PREFIX + label + ".zip"
+    require(source.get("S3Bucket") == bucket and source.get("S3Key") == expected_source, "Registered source does not match the inspected artifact.")
+    summary(f"Inspected registered version: {label} | {version.get('Status') or 'standard ZIP'}.")
+    # Existing permissions; all severities for only the failed release time window.
+    events = aws("elasticbeanstalk", "describe-events", "--environment-id", ENVIRONMENT_ID, "--start-time", INSPECT_START, "--end-time", INSPECT_END, "--max-items", "100").get("Events", [])
+    for event in events:
+        if event.get("EnvironmentName") != ENVIRONMENT:
+            continue
+        msg = " ".join(str(event.get("Message", "")).split()).replace(account, "[account]")
+        msg = re.sub(r"\\b(?:AKIA|ASIA)[A-Z0-9]{16}\\b", "[redacted-access-key]", msg)
+        msg = re.sub(r"(?i)(X-Amz-(?:Credential|Security-Token|Signature)=)[^&\\s]+", r"\\1[redacted]", msg)
+        summary(f"{event.get('EventDate')} | {event.get('Severity')} | {msg[:1200]}")
+    summary("Exact failed-release storage metadata (no object body read):")
+    for name, key in (("Source ZIP", expected_source), ("Generated runtime version", RUNTIME_VERSIONS_PREFIX + label.removeprefix("tw-"))):
+        try:
+            info = aws("s3api", "head-object", "--bucket", bucket, "--key", key, "--expected-bucket-owner", account)
+            summary(f"{name}: present | size={info.get('ContentLength')} | encryption={info.get('ServerSideEncryption', 'not reported')}.")
+        except subprocess.CalledProcessError:
+            summary(f"{name}: metadata unavailable (object absent or inaccessible).")
+    report_live_target()
+    summary("Inspection complete: no mutation requested.")
 
 
 def report_live_target() -> None:
@@ -407,6 +442,8 @@ if __name__ == "__main__":
         elif mode == "events":
             report_recent_events()
             report_live_target()
+        elif mode == "inspect":
+            inspect_failed_release()
         elif mode == "prepare":
             prior = prepare(Path(sys.argv[2]))
             with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
