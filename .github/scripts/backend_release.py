@@ -27,8 +27,8 @@ RUNTIME_MANIFEST_PREFIX = f"resources/environments/{ENVIRONMENT_ID}/_runtime/ver
 RUNTIME_VERSIONS_PREFIX = f"resources/environments/{ENVIRONMENT_ID}/_runtime/_versions/{APPLICATION}/tw-"
 ROLE_PATTERN = r"arn:aws:iam::([0-9]{12}):role/TravelWaste-GitHub-Backend"
 VERSION_PATTERN = r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}"
-FIRST_RELEASE_BASE = "3dd168d110f047046d24cc3357ac8367231b3577"
-FIRST_RELEASE_TITLE = "Owner-approved TravelWaste deploy with verified manifest cleanup"
+FIRST_RELEASE_BASE = "d03d5f39638436122695a67d36b1bcae9f06072b"
+FIRST_RELEASE_TITLE = "Owner-approved TravelWaste deploy with verified manifest read and write"
 FIRST_RELEASE_VERSION = "tw-710b9b100663-52082826126-1"
 INSPECT_LABEL = "tw-710b9b100663-52082826126-1"
 INSPECT_START = "2026-12-27T08:40:00Z"
@@ -82,13 +82,14 @@ def session_policy(account: str, mode: str) -> dict:
             # CloudTrail recorded GetObject/HeadObject probes and a denied PutObject
             # on the separate shared TravelWaste extension cache. Read/write only.
             {"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject"], "Resource": bucket + "/" + SHARED_RUNTIME_PREFIX + "*"},
-            # CloudTrail confirmed cleanup of generated runtime versions and the
-            # distinct manifest prefix; never delete source ZIPs or extensions.
-            {"Effect": "Allow", "Action": "s3:DeleteObject", "Resource": [bucket + "/" + RUNTIME_VERSIONS_PREFIX + "*", bucket + "/" + RUNTIME_MANIFEST_PREFIX + "*"]},
-            # Compact the DescribeStack reads to stay below STS 2048 characters.
-            # The IAM role still grants only the explicitly approved Describe actions
+            # Beanstalk events confirmed read/write and cleanup of the runtime
+            # manifest prefix. Only this prefix and generated tw-* runtime versions
+            # allow deletion; never source ZIPs or extensions.
+            {"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"], "Resource": [bucket + "/" + RUNTIME_VERSIONS_PREFIX + "*", bucket + "/" + RUNTIME_MANIFEST_PREFIX + "*"]},
+            # Compact CloudFormation Describe/List reads to stay below STS 2048 characters.
+            # The IAM role still grants only the explicitly approved read actions
             # and this session is restricted to the exact environment stack ARN.
-            {"Effect": "Allow", "Action": ["cloudformation:GetTemplate", "cloudformation:DescribeStack*", "cloudformation:ListStackResources"],
+            {"Effect": "Allow", "Action": ["cloudformation:GetTemplate", "cloudformation:Describe*", "cloudformation:List*"],
              "Resource": f"arn:aws:cloudformation:{REGION}:{account}:stack/awseb-{ENVIRONMENT_ID}-stack/*"},
             {"Effect": "Allow", "Action": "elasticbeanstalk:UpdateEnvironment", "Resource": base + "environment/" + APPLICATION + "/" + ENVIRONMENT,
              "Condition": {"ArnLike": {"elasticbeanstalk:FromApplicationVersion": base + "applicationversion/" + APPLICATION + "/tw-*"}}},
@@ -229,12 +230,15 @@ def report_live_target() -> None:
 
 
 def target_ready_for_release(env: dict) -> bool:
-    if env.get("Status") != "Ready" or env.get("Health") != "Green":
+    if env.get("Status") != "Ready":
         return False
     if is_first_release():
-        # Diagnostic retry only from the manually verified healthy release.
-        return env.get("VersionLabel") == FIRST_RELEASE_VERSION
-    return True
+        # One owner-approved recovery from the exact previous production version.
+        # check_target and publish also independently require both live health APIs.
+        if env.get("VersionLabel") != FIRST_RELEASE_VERSION:
+            return False
+        return env.get("Health") == "Green" or (env.get("Health") == "Red" and env.get("HealthStatus") == "Degraded")
+    return env.get("Health") == "Green"
 
 
 def check_target() -> tuple[str, str, dict]:
@@ -242,6 +246,8 @@ def check_target() -> tuple[str, str, dict]:
     require(aws("sts", "get-caller-identity").get("Account") == account, "AWS account does not match the repository role.")
     env = get_environment()
     require(target_ready_for_release(env), "Production is not Ready/Green or its version does not match the approved diagnostic baseline.")
+    if env.get("Health") == "Red":
+        summary("One-time owner-approved recovery from verified Red/Degraded baseline; both API health checks required.")
     previous = get_version(env["VersionLabel"])
     source = previous.get("SourceBundle", {})
     require(source.get("S3Bucket") and source.get("S3Key"), "No source bundle is registered for the current version; inspect rollback availability.")
