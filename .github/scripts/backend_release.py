@@ -19,6 +19,8 @@ REGION = "eu-south-1"
 APPLICATION = "TravelWaste"
 ENVIRONMENT = "TravelWaste-prod"
 ENVIRONMENT_ID = "e-txg8dvx6mf"
+SCALING_GROUP_NAME = "awseb-e-txg8dvx6mf-stack-AWSEBAutoScalingGroup-m4utus1nBxal"
+SCALING_GROUP_ID = "30e74d8a-9261-48ff-a8c2-d7770bcff799"
 HEALTH_ORIGIN = "https://d1twz79fzyu4lb.cloudfront.net"
 PREFIX = "travelwaste-backend/releases/"
 RUNTIME_PREFIX = f"resources/environments/{ENVIRONMENT_ID}/_runtime/_embedded_extensions/{APPLICATION}/"
@@ -27,9 +29,9 @@ RUNTIME_MANIFEST_PREFIX = f"resources/environments/{ENVIRONMENT_ID}/_runtime/ver
 RUNTIME_VERSIONS_PREFIX = f"resources/environments/{ENVIRONMENT_ID}/_runtime/_versions/{APPLICATION}/tw-"
 ROLE_PATTERN = r"arn:aws:iam::([0-9]{12}):role/TravelWaste-GitHub-Backend"
 VERSION_PATTERN = r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}"
-FIRST_RELEASE_BASE = "d03d5f39638436122695a67d36b1bcae9f06072b"
-FIRST_RELEASE_TITLE = "Owner-approved TravelWaste deploy with verified manifest read and write"
-FIRST_RELEASE_VERSION = "tw-710b9b100663-52082826126-1"
+FIRST_RELEASE_BASE = "b8a864fcd9417e7c14f262790c8f3f6f00724819"
+FIRST_RELEASE_TITLE = "Owner-approved TravelWaste deploy with verified scaling permissions"
+FIRST_RELEASE_VERSION = "tw-d03d5f396384-52128962747-1"
 INSPECT_LABEL = "tw-710b9b100663-52082826126-1"
 INSPECT_START = "2026-12-27T08:40:00Z"
 INSPECT_END = "2026-12-27T08:46:00Z"
@@ -50,6 +52,10 @@ def artifact_bucket(account: str) -> str:
     return f"elasticbeanstalk-{REGION}-{account}"
 
 
+def scaling_group_arn(account: str) -> str:
+    return f"arn:aws:autoscaling:{REGION}:{account}:autoScalingGroup:{SCALING_GROUP_ID}:autoScalingGroupName/{SCALING_GROUP_NAME}"
+
+
 def session_policy(account: str, mode: str) -> dict:
     require(mode in {"read", "prepare", "release", "inspect"}, "Unknown policy mode.")
     write = mode in {"prepare", "release"}
@@ -59,33 +65,32 @@ def session_policy(account: str, mode: str) -> dict:
     # Release-only bucket metadata reads use a compact action pattern to fit STS.
     # The reviewed role grants only GetBucketLocation/GetBucketPolicy on this bucket.
     statements = [
-        {"Effect": "Allow", "Action": ["elasticbeanstalk:DescribeEnvironments", "elasticbeanstalk:DescribeApplicationVersions"] + (["autoscaling:Describe*"] if mode == "release" else []), "Resource": "*", "Condition": region_check},
+        {"Effect": "Allow", "Action": ["elasticbeanstalk:DescribeEnvironments", "elasticbeanstalk:DescribeApplicationVersions"] + (["autoscaling:Describe*", "ec2:DescribeLaunchTemplate*"] if mode == "release" else []), "Resource": "*", "Condition": region_check},
         {"Effect": "Allow", "Action": ["s3:GetBucket*", "s3:ListBucket"] if mode == "release" else ["s3:GetBucketLocation", "s3:ListBucket"] if write else "s3:GetBucketLocation", "Resource": bucket},
     ]
     if not write:
         statements.append({"Effect": "Allow", "Action": "elasticbeanstalk:DescribeEvents", "Resource": [base + "application/" + APPLICATION, base + "environment/" + APPLICATION + "/" + ENVIRONMENT]})
     if mode == "inspect":
         statements.append({"Effect": "Allow", "Action": "s3:GetObject", "Resource": [bucket + "/" + PREFIX + INSPECT_LABEL + ".zip", bucket + "/" + RUNTIME_VERSIONS_PREFIX + INSPECT_LABEL.removeprefix("tw-")]})
-    if write:
+    if mode == "prepare":
         statements.extend([
-            {"Effect": "Allow", "Action": ["s3:PutObject", "s3:GetObject"] if mode == "prepare" else "s3:GetObject", "Resource": bucket + "/" + PREFIX + "*"},
+            {"Effect": "Allow", "Action": ["s3:PutObject", "s3:GetObject"], "Resource": bucket + "/" + PREFIX + "*"},
             {"Effect": "Allow", "Action": "s3:GetObjectAcl", "Resource": bucket + "/*"},
         ])
     if mode == "prepare":
         statements.append({"Effect": "Allow", "Action": "elasticbeanstalk:CreateApplicationVersion", "Resource": [base + "application/" + APPLICATION, base + "applicationversion/" + APPLICATION + "/tw-*"]})
     if mode == "release":
         statements.extend([
-            # Beanstalk S3 operations documented for customer-owned environment storage.
-            # CopyObject needs destination writes; ACL changes remain confined to
-            # the two owner-approved runtime prefixes for this application/environment.
-            {"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "s3:PutObjectAcl"], "Resource": [bucket + "/" + RUNTIME_PREFIX + "*", bucket + "/" + RUNTIME_VERSIONS_PREFIX + "*"]},
-            # CloudTrail recorded GetObject/HeadObject probes and a denied PutObject
-            # on the separate shared TravelWaste extension cache. Read/write only.
-            {"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject"], "Resource": bucket + "/" + SHARED_RUNTIME_PREFIX + "*"},
-            # Beanstalk events confirmed read/write and cleanup of the runtime
-            # manifest prefix. Only this prefix and generated tw-* runtime versions
-            # allow deletion; never source ZIPs or extensions.
-            {"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"], "Resource": [bucket + "/" + RUNTIME_VERSIONS_PREFIX + "*", bucket + "/" + RUNTIME_MANIFEST_PREFIX + "*"]},
+            # STS plaintext limit: group object reads by bucket, and writes by
+            # four exact runtime prefixes. The role itself retains its reviewed
+            # GetObject prefixes and ACL permissions (not on shared/manifests).
+            # Preserve the exact deletion scope and prohibit source ZIP writes.
+            {"Effect": "Allow", "Action": ["s3:GetObject", "s3:GetObjectAcl"], "Resource": bucket + "/*"},
+            {"Effect": "Allow", "Action": ["s3:PutObject", "s3:PutObjectAcl"], "Resource": [bucket + "/" + RUNTIME_PREFIX + "*", bucket + "/" + SHARED_RUNTIME_PREFIX + "*"]},
+            {"Effect": "Allow", "Action": ["s3:PutObject", "s3:PutObjectAcl", "s3:DeleteObject"], "Resource": [bucket + "/" + RUNTIME_VERSIONS_PREFIX + "*", bucket + "/" + RUNTIME_MANIFEST_PREFIX + "*"]},
+            # Beanstalk requires temporary scaling suspension and resumption only
+            # on the precise group observed in its deployment error.
+            {"Effect": "Allow", "Action": ["autoscaling:SuspendProcesses", "autoscaling:ResumeProcesses"], "Resource": scaling_group_arn(account)},
             # Compact CloudFormation Describe/List reads to stay below STS 2048 characters.
             # The IAM role still grants only the explicitly approved read actions
             # and this session is restricted to the exact environment stack ARN.
@@ -230,15 +235,11 @@ def report_live_target() -> None:
 
 
 def target_ready_for_release(env: dict) -> bool:
-    if env.get("Status") != "Ready":
+    if env.get("Status") != "Ready" or env.get("Health") != "Green":
         return False
     if is_first_release():
-        # One owner-approved recovery from the exact previous production version.
-        # check_target and publish also independently require both live health APIs.
-        if env.get("VersionLabel") != FIRST_RELEASE_VERSION:
-            return False
-        return env.get("Health") == "Green" or (env.get("Health") == "Red" and env.get("HealthStatus") == "Degraded")
-    return env.get("Health") == "Green"
+        return env.get("VersionLabel") == FIRST_RELEASE_VERSION
+    return True
 
 
 def check_target() -> tuple[str, str, dict]:
@@ -246,8 +247,6 @@ def check_target() -> tuple[str, str, dict]:
     require(aws("sts", "get-caller-identity").get("Account") == account, "AWS account does not match the repository role.")
     env = get_environment()
     require(target_ready_for_release(env), "Production is not Ready/Green or its version does not match the approved diagnostic baseline.")
-    if env.get("Health") == "Red":
-        summary("One-time owner-approved recovery from verified Red/Degraded baseline; both API health checks required.")
     previous = get_version(env["VersionLabel"])
     source = previous.get("SourceBundle", {})
     require(source.get("S3Bucket") and source.get("S3Key"), "No source bundle is registered for the current version; inspect rollback availability.")
@@ -397,6 +396,23 @@ def prepare(bundle: Path) -> str:
     return prior
 
 
+def suspended_scaling_processes(account: str) -> frozenset[str]:
+    groups = aws("autoscaling", "describe-auto-scaling-groups", "--auto-scaling-group-names", SCALING_GROUP_NAME).get("AutoScalingGroups", [])
+    require(len(groups) == 1 and groups[0].get("AutoScalingGroupARN") == scaling_group_arn(account), "Expected Auto Scaling group identity not found; stop.")
+    return frozenset(item["ProcessName"] for item in groups[0].get("SuspendedProcesses", []))
+
+
+def verify_scaling_after_failure(account: str, before: frozenset[str]) -> None:
+    try:
+        after = suspended_scaling_processes(account)
+        if after == before:
+            summary("Auto Scaling suspension state unchanged after failed deployment.")
+        else:
+            summary("WARNING: Auto Scaling suspension state changed; inspect the group. No direct resume/suspend was attempted.")
+    except (RuntimeError, ValueError, KeyError, OSError, subprocess.SubprocessError):
+        summary("Auto Scaling state verification incomplete; inspect the group before retrying.")
+
+
 def publish(bundle: Path, prior: str) -> None:
     sha = check_release_gate()
     check_bundle(bundle)
@@ -416,6 +432,8 @@ def publish(bundle: Path, prior: str) -> None:
     current = get_environment()
     require(target_ready_for_release(current) and current.get("VersionLabel") == prior, "Production changed during upload; no environment update performed.")
     check_health()
+    scaling_before = suspended_scaling_processes(account)
+    summary("Verified Auto Scaling group and recorded its pre-deploy suspension state.")
     try:
         accepted = aws("elasticbeanstalk", "update-environment", "--environment-id", ENVIRONMENT_ID, "--version-label", label)
         summary(f"UpdateEnvironment accepted; reported status: {accepted.get('Status', 'not reported')}.")
@@ -429,8 +447,15 @@ def publish(bundle: Path, prior: str) -> None:
                 summary("Previous version remains current; API and DB OK after rejected update.")
         except (RuntimeError, ValueError, KeyError, OSError, subprocess.SubprocessError):
             summary("Post-failure verification incomplete; inspect the environment before retrying.")
+        verify_scaling_after_failure(account, scaling_before)
         raise
-    wait_for_deployment(label)
+    try:
+        wait_for_deployment(label)
+    except (RuntimeError, ValueError, KeyError, OSError, subprocess.SubprocessError):
+        verify_scaling_after_failure(account, scaling_before)
+        raise
+    require(suspended_scaling_processes(account) == scaling_before, "Auto Scaling suspension state changed during deployment; inspect the group before a new release.")
+    summary("Auto Scaling suspension state unchanged after deployment.")
     summary(f"Published {label}; Elastic Beanstalk Ready/Green and both public health endpoints verified twice.")
     summary("No database rollback was performed. Previous version remains registered; restore it only after checking migration compatibility and backup.")
 
