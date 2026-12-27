@@ -19,51 +19,64 @@ GATE = {"ROLE_ARN": ROLE, "GITHUB_REF": "refs/heads/main", "GITHUB_SHA": SHA, "G
 
 class ReleaseTests(unittest.TestCase):
     def test_read_policy_has_no_write(self):
-        data = release.session_policy(ACCOUNT, False)
+        data = release.session_policy(ACCOUNT, "read")
         actions = {action for stmt in data["Statement"] for action in ([stmt["Action"]] if isinstance(stmt["Action"], str) else stmt["Action"])}
         self.assertEqual(actions, {"elasticbeanstalk:DescribeEnvironments", "elasticbeanstalk:DescribeApplicationVersions", "elasticbeanstalk:DescribeEvents", "s3:GetBucketLocation"})
 
     def test_release_policy_is_scoped(self):
-        data = release.session_policy(ACCOUNT, True)
+        data = release.session_policy(ACCOUNT, "release")
         self.assertLessEqual(len(json.dumps(data, separators=(",", ":"))), 2048)
         updates = [s for s in data["Statement"] if s["Action"] == "elasticbeanstalk:UpdateEnvironment"]
         self.assertEqual(len(updates), 1)
         self.assertTrue(updates[0]["Resource"].endswith("environment/TravelWaste/TravelWaste-prod"))
         self.assertTrue(updates[0]["Condition"]["ArnLike"]["elasticbeanstalk:FromApplicationVersion"].endswith("/tw-*"))
         self.assertNotIn("AdministratorAccess", json.dumps(data))
-        self.assertNotIn("s3:DeleteObject", json.dumps(data))
+        self.assertNotIn("elasticbeanstalk:CreateApplicationVersion", json.dumps(data))
 
     def test_runtime_access_is_release_only_and_exactly_scoped(self):
         bucket = f"arn:aws:s3:::elasticbeanstalk-eu-south-1-{ACCOUNT}"
         runtime = bucket + "/resources/environments/e-txg8dvx6mf/_runtime/_embedded_extensions/TravelWaste/*"
         runtime_versions = bucket + "/resources/environments/e-txg8dvx6mf/_runtime/_versions/TravelWaste/tw-*"
-        read = release.session_policy(ACCOUNT, False)["Statement"]
-        write = release.session_policy(ACCOUNT, True)["Statement"]
+        read = release.session_policy(ACCOUNT, "read")["Statement"]
+        write = release.session_policy(ACCOUNT, "release")["Statement"]
         self.assertNotIn(runtime, json.dumps(read))
         self.assertNotIn(runtime_versions, json.dumps(read))
         self.assertEqual([s for s in write if "s3:PutObjectAcl" in ([s["Action"]] if isinstance(s["Action"], str) else s["Action"])], [{"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "s3:PutObjectAcl"], "Resource": [runtime, runtime_versions]}])
         self.assertEqual([s for s in write if s["Resource"] == bucket], [{"Effect": "Allow", "Action": ["s3:GetBucketLocation", "s3:ListBucket"], "Resource": bucket}])
         self.assertNotIn("s3:ListBucket", json.dumps(read))
         self.assertNotIn("s3:PutObjectAcl", json.dumps(read))
-        self.assertNotIn("s3:DeleteObject", json.dumps(write))
+        self.assertEqual([s for s in write if s["Action"] == "s3:DeleteObject"], [{"Effect": "Allow", "Action": "s3:DeleteObject", "Resource": runtime_versions}])
+        self.assertNotIn("s3:DeleteObject", json.dumps(read))
         writable = {resource for s in write if "s3:PutObject" in ([s["Action"]] if isinstance(s["Action"], str) else s["Action"]) for resource in ([s["Resource"]] if isinstance(s["Resource"], str) else s["Resource"])}
-        self.assertEqual(writable, {bucket + "/travelwaste-backend/releases/*", runtime, runtime_versions})
+        self.assertEqual(writable, {runtime, runtime_versions})
 
     def test_bucket_acl_read_and_regional_autoscaling_are_exactly_scoped(self):
         bucket = f"arn:aws:s3:::elasticbeanstalk-eu-south-1-{ACCOUNT}"
         prefix = bucket + "/travelwaste-backend/releases/*"
-        read = release.session_policy(ACCOUNT, False)["Statement"]
-        write = release.session_policy(ACCOUNT, True)["Statement"]
+        read = release.session_policy(ACCOUNT, "read")["Statement"]
+        write = release.session_policy(ACCOUNT, "release")["Statement"]
         self.assertNotIn("s3:GetObjectAcl", json.dumps(read))
         self.assertNotIn("autoscaling:", json.dumps(read))
         self.assertEqual([s for s in write if s["Resource"] == bucket + "/*"], [{"Effect": "Allow", "Action": "s3:GetObjectAcl", "Resource": bucket + "/*"}])
-        self.assertEqual([s for s in write if s["Resource"] == prefix], [{"Effect": "Allow", "Action": ["s3:PutObject", "s3:GetObject"], "Resource": prefix}])
+        self.assertEqual([s for s in write if s["Resource"] == prefix], [{"Effect": "Allow", "Action": "s3:GetObject", "Resource": prefix}])
         self.assertEqual([s for s in write if "autoscaling:" in json.dumps(s["Action"])], [{"Effect": "Allow", "Action": "autoscaling:Describe*", "Resource": "*", "Condition": {"StringEquals": {"aws:RequestedRegion": "eu-south-1"}}}])
+
+    def test_preparation_scope_cannot_modify_environment_or_runtime(self):
+        data = release.session_policy(ACCOUNT, "prepare")
+        policy = json.dumps(data, separators=(",", ":"))
+        self.assertLessEqual(len(policy), 2048)
+        self.assertLessEqual(len(json.dumps(release.session_policy(ACCOUNT, "read"), separators=(",", ":"))), 2048)
+        self.assertIn("elasticbeanstalk:CreateApplicationVersion", policy)
+        self.assertNotIn("elasticbeanstalk:UpdateEnvironment", policy)
+        self.assertNotIn("s3:DeleteObject", policy)
+        self.assertNotIn("_runtime/", policy)
+        self.assertNotIn("cloudformation:", policy)
+        self.assertNotIn("autoscaling:", policy)
 
     def test_events_are_scoped_read_only_and_absent_from_release_session(self):
         base = f"arn:aws:elasticbeanstalk:eu-south-1:{ACCOUNT}:"
-        read = release.session_policy(ACCOUNT, False)["Statement"]
-        write = release.session_policy(ACCOUNT, True)["Statement"]
+        read = release.session_policy(ACCOUNT, "read")["Statement"]
+        write = release.session_policy(ACCOUNT, "release")["Statement"]
         self.assertEqual([s for s in read if s["Action"] == "elasticbeanstalk:DescribeEvents"], [{"Effect": "Allow", "Action": "elasticbeanstalk:DescribeEvents", "Resource": [base + "application/TravelWaste", base + "environment/TravelWaste/TravelWaste-prod"]}])
         self.assertNotIn("elasticbeanstalk:DescribeEvents", json.dumps(write))
 
@@ -84,8 +97,8 @@ class ReleaseTests(unittest.TestCase):
     def test_stack_access_is_release_only_and_read_only(self):
         stack = f"arn:aws:cloudformation:eu-south-1:{ACCOUNT}:stack/awseb-e-txg8dvx6mf-stack/*"
         expected = ["cloudformation:GetTemplate", "cloudformation:DescribeStacks", "cloudformation:DescribeStackResources", "cloudformation:DescribeStackResource", "cloudformation:DescribeStackEvents", "cloudformation:ListStackResources"]
-        read = release.session_policy(ACCOUNT, False)["Statement"]
-        write = release.session_policy(ACCOUNT, True)["Statement"]
+        read = release.session_policy(ACCOUNT, "read")["Statement"]
+        write = release.session_policy(ACCOUNT, "release")["Statement"]
         self.assertNotIn("cloudformation:", json.dumps(read))
         self.assertEqual([s for s in write if "cloudformation:" in json.dumps(s["Action"])], [{"Effect": "Allow", "Action": expected, "Resource": stack}])
 
@@ -146,7 +159,7 @@ class ReleaseTests(unittest.TestCase):
         degraded = dict(OLD, Health="Red", HealthStatus="Degraded")
         env = dict(GATE, GITHUB_EVENT_NAME="push", EVENT_BEFORE=release.FIRST_RELEASE_BASE, HEAD_COMMIT_MESSAGE=release.FIRST_RELEASE_TITLE)
         with patch.dict(os.environ, env, clear=True), patch.object(release, "check_bundle"), patch.object(release, "get_environment", return_value=degraded), patch.object(release, "get_version", return_value={"SourceBundle": {"S3Bucket": "bucket", "S3Key": "key"}}), patch.object(release, "aws", side_effect=[{"Account": ACCOUNT}, {"LocationConstraint": release.REGION}]) as aws, patch.object(release, "check_health", side_effect=RuntimeError("unhealthy")), self.assertRaises(RuntimeError):
-            release.deploy(Path("bundle.zip"))
+            release.prepare(Path("bundle.zip"))
         self.assertEqual(aws.call_count, 2)
 
     def test_failed_release_diagnoses_persistent_previous_version_without_redeploying(self):
@@ -160,7 +173,7 @@ class ReleaseTests(unittest.TestCase):
         env.pop("RELEASE_ENABLED")
         env.pop("BACKUP_CONFIRMED")
         with patch.dict(os.environ, env, clear=True), patch.object(release, "check_bundle"), patch.object(release, "check_target", return_value=(ACCOUNT, release.artifact_bucket(ACCOUNT), dict(OLD, VersionLabel="other"))), patch.object(release, "aws") as aws, self.assertRaises(RuntimeError):
-            release.deploy(Path("bundle.zip"))
+            release.prepare(Path("bundle.zip"))
         aws.assert_not_called()
 
     def test_wrong_environment_is_rejected(self):
@@ -217,7 +230,8 @@ class ReleaseTests(unittest.TestCase):
 
     def test_release_only_updates_expected_env_version(self):
         with patch.dict(os.environ, GATE, clear=True), patch.object(release, "check_bundle"), patch.object(release, "check_target", return_value=(ACCOUNT, release.artifact_bucket(ACCOUNT), OLD)), patch.object(release, "get_environment", return_value=OLD), patch.object(release, "aws") as aws, patch.object(release, "verify_uploaded_bundle"), patch.object(release, "verify_registered_version"), patch.object(release, "wait_for_deployment"), patch.object(release, "summary"):
-            release.deploy(Path("bundle.zip"))
+            prior = release.prepare(Path("bundle.zip"))
+            release.publish(Path("bundle.zip"), prior)
             calls = [call.args for call in aws.call_args_list]
             self.assertEqual([call[:2] for call in calls], [("s3api", "put-object"), ("elasticbeanstalk", "create-application-version"), ("elasticbeanstalk", "update-environment")])
             self.assertEqual(calls[-1], ("elasticbeanstalk", "update-environment", "--environment-id", release.ENVIRONMENT_ID, "--version-label", "tw-aaaaaaaaaaaa-123-1"))
@@ -230,7 +244,8 @@ class ReleaseTests(unittest.TestCase):
                 raise subprocess.CalledProcessError(254, args)
             return {}
         with patch.dict(os.environ, GATE, clear=True), patch.object(release, "check_bundle"), patch.object(release, "check_target", return_value=(ACCOUNT, release.artifact_bucket(ACCOUNT), OLD)), patch.object(release, "get_environment", return_value=OLD) as environment, patch.object(release, "aws", side_effect=call) as aws, patch.object(release, "verify_uploaded_bundle"), patch.object(release, "verify_registered_version"), patch.object(release, "check_health") as health, patch.object(release, "wait_for_deployment") as wait, patch.object(release, "summary") as summary, self.assertRaises(subprocess.CalledProcessError):
-            release.deploy(Path("bundle.zip"))
+            prior = release.prepare(Path("bundle.zip"))
+            release.publish(Path("bundle.zip"), prior)
         self.assertEqual(environment.call_count, 2)
         self.assertEqual(aws.call_count, 3)
         health.assert_called_once()
@@ -239,12 +254,18 @@ class ReleaseTests(unittest.TestCase):
 
     def test_concurrent_production_change_prevents_update(self):
         with patch.dict(os.environ, GATE, clear=True), patch.object(release, "check_bundle"), patch.object(release, "check_target", return_value=(ACCOUNT, release.artifact_bucket(ACCOUNT), OLD)), patch.object(release, "get_environment", return_value=dict(OLD, VersionLabel="changed")), patch.object(release, "aws") as aws, patch.object(release, "verify_uploaded_bundle"), patch.object(release, "verify_registered_version"), patch.object(release, "summary"), self.assertRaises(RuntimeError):
-            release.deploy(Path("bundle.zip"))
+            prior = release.prepare(Path("bundle.zip"))
+            release.publish(Path("bundle.zip"), prior)
         self.assertEqual(aws.call_count, 2)
+
+    def test_publish_refuses_mismatched_prepared_previous_version(self):
+        with patch.dict(os.environ, GATE, clear=True), patch.object(release, "check_bundle"), patch.object(release, "check_target", return_value=(ACCOUNT, release.artifact_bucket(ACCOUNT), OLD)), patch.object(release, "aws") as aws, self.assertRaises(RuntimeError):
+            release.publish(Path("bundle.zip"), "changed")
+        aws.assert_not_called()
 
     def test_new_release_rejected_on_previous_version_mismatch(self):
         with patch.dict(os.environ, dict(GATE, EXPECTED_VERSION="wrong"), clear=True), patch.object(release, "check_bundle"), patch.object(release, "check_target", return_value=(ACCOUNT, release.artifact_bucket(ACCOUNT), OLD)), patch.object(release, "aws") as aws, self.assertRaises(RuntimeError):
-            release.deploy(Path("bundle.zip"))
+            release.prepare(Path("bundle.zip"))
         aws.assert_not_called()
 
     def test_post_deploy_checks_both_health_endpoints_twice(self):
