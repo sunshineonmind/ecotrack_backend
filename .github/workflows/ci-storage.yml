@@ -57,7 +57,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        version: ["10.11", "11.4"]
+        version: ["10.11", "11.4", "11.8.8"]
     env:
       DB_HOST: 127.0.0.1
       DB_PORT: 3306
@@ -101,7 +101,7 @@ jobs:
             "mariadb:$MARIADB_VERSION" \
             --ssl-ca=/tls/ca.pem --ssl-cert=/tls/server.pem --ssl-key=/tls/server.key --require-secure-transport=ON
           for i in {1..60}; do
-            if node -e 'const {db}=require("./dist/config/database");(async()=>{try{const [r]=await db.query("SHOW SESSION STATUS LIKE ?",["Ssl_cipher"]);if(!r[0]?.Value)throw Error("TLS required");console.log("MariaDB TLS established");}finally{await db.end()}})().catch(()=>process.exitCode=1)' ; then
+            if node -e 'const {db}=require("./dist/config/database");(async()=>{try{const [r]=await db.query("SHOW SESSION STATUS LIKE ?",["Ssl_cipher"]);if(!r[0]?.Value)throw Error("TLS required");const [v]=await db.query("SELECT VERSION() AS version");const actual=String(v[0].version);const expected=process.env.MARIADB_VERSION;if(!(actual===expected||actual.startsWith(expected+".")||actual.startsWith(expected+"-")))throw Error("Unexpected MariaDB version: "+actual);console.log("MariaDB TLS established; database version:",actual);}finally{await db.end()}})().catch(e=>{console.error(e.message);process.exitCode=1})' ; then
               exit 0
             fi
             sleep 2
