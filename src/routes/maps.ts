@@ -1,5 +1,10 @@
 import { Router } from "express";
 import { db } from "../config/database";
+import {actor} from "../auth/identity";
+import {AuthInputError,field} from "../auth/validation";
+import {transaction} from "../storage/repository";
+import {parseGrid,parseImage,InputError} from "../storage/validation";
+import type {ResultSetHeader} from "mysql2/promise";
 
 const router = Router();
 
@@ -15,7 +20,7 @@ router.get("/", async (_req, res) => {
         m.practice_id AS practiceId,
         m.name,
         m.location,
-        m.customer,
+        COALESCE(p.customer,m.customer) AS customer,
         m.responsible,
         m.status,
         m.notes,
@@ -43,7 +48,8 @@ router.get("/", async (_req, res) => {
         m.created_at,
         m.updated_at,
         p.code,
-        p.title
+        p.title,
+        p.customer
       ORDER BY m.updated_at DESC
     `);
 
@@ -72,7 +78,7 @@ router.get("/practice/:practiceId", async (req, res) => {
           m.practice_id AS practiceId,
           m.name,
           m.location,
-          m.customer,
+          COALESCE(p.customer,m.customer) AS customer,
           m.responsible,
           m.status,
           m.notes,
@@ -154,7 +160,7 @@ router.get("/:id", async (req, res) => {
           m.practice_id AS practiceId,
           m.name,
           m.location,
-          m.customer,
+          COALESCE(p.customer,m.customer) AS customer,
           m.responsible,
           m.status,
           m.notes,
@@ -226,20 +232,21 @@ router.get("/:id", async (req, res) => {
  */
 router.post("/", async (req, res) => {
   try {
+    const grid=parseGrid(req.body.grid??{cols:10,rows:6});
+    const photo=req.body.photo?parseImage(req.body.photo):null;
     const {
       practiceId,
       name,
       location,
       responsible,
       notes,
-      createdBy,
     } = req.body;
 
     if (
-      !practiceId ||
-      !name ||
-      !location ||
-      !responsible
+      !Number.isSafeInteger(practiceId)||practiceId<=0 ||
+      typeof name!=="string"||!name.trim()||name.length>150 ||
+      typeof location!=="string"||!location.trim()||location.length>255 ||
+      typeof responsible!=="string"||!responsible.trim()||responsible.length>255
     ) {
       res.status(400).json({
         message:
@@ -303,37 +310,14 @@ router.post("/", async (req, res) => {
       return;
     }
 
-    const [result] = await db.execute(
-      `
-        INSERT INTO maps (
-          practice_id,
-          name,
-          location,
-          customer,
-          responsible,
-          status,
-          notes,
-          created_by
-        )
-        VALUES (?, ?, ?, ?, ?, 'DRAFT', ?, ?)
-      `,
-      [
-        practiceId,
-        name,
-        location,
-        practice.customer,
-        responsible,
-        notes || null,
-        createdBy || null,
-      ]
-    );
-
-    const insertResult = result as {
-      insertId: number;
-    };
+    const insertId=await transaction(async conn=>{
+      const [result]=await conn.execute<ResultSetHeader>("INSERT INTO maps(practice_id,name,location,customer,responsible,status,notes,created_by,grid_cols,grid_rows) VALUES(?,?,?,?,?,'DRAFT',?,?,?,?)",[practiceId,name,location,practice.customer,responsible,notes||null,actor(res),grid.cols,grid.rows]);
+      if(photo)await conn.execute("INSERT INTO storage_map_images(map_id,mime,image_bytes,description,created_by) VALUES(?,?,?,?,?)",[result.insertId,photo.mime,photo.bytes,"Foto area di stoccaggio",actor(res)]);
+      return result.insertId;
+    });
 
     res.status(201).json({
-      id: insertResult.insertId,
+      id: insertId,
       practiceId: Number(practiceId),
       practiceCode: practice.code,
       practiceTitle: practice.title,
@@ -343,10 +327,11 @@ router.post("/", async (req, res) => {
       responsible,
       status: "DRAFT",
       notes: notes || null,
-      createdBy: createdBy || null,
+      createdBy: actor(res),
       bags: [],
     });
   } catch (error: any) {
+    if(error instanceof InputError){res.status(400).json({message:error.message});return;}
     console.error("Error creating map:", error);
 
     if (error?.code === "ER_DUP_ENTRY") {
@@ -361,6 +346,20 @@ router.post("/", async (req, res) => {
       message: "Errore durante la creazione della mappa",
     });
   }
+});
+
+
+// Update only the descriptive fields; the practice/customer and physical layout
+// are governed by their own workflows.
+router.patch("/:id",async(req,res)=>{
+  try{
+    const id=Number(req.params.id);
+    if(!Number.isSafeInteger(id)||id<=0)throw new AuthInputError("Mappa non valida.");
+    const name=field(req.body?.name,"Nome",150),location=field(req.body?.location,"Luogo",255),responsible=field(req.body?.responsible,"Responsabile",255),notes=field(req.body?.notes,"Note",5000,false);
+    const [result]=await db.execute<ResultSetHeader>("UPDATE maps SET name=?,location=?,responsible=?,notes=? WHERE id=? AND status<>'CLOSED'",[name,location,responsible,notes||null,id]);
+    if(!result.affectedRows){res.status(409).json({message:"Mappa non trovata o chiusa."});return;}
+    res.json({ok:true});
+  }catch(error){if(error instanceof AuthInputError){res.status(400).json({message:error.message});return;}console.error("Map metadata update failed",error);res.status(500).json({message:"Modifica mappa non riuscita."});}
 });
 
 export default router;

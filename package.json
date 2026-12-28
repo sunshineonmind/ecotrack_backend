@@ -5,7 +5,9 @@
   "scripts": {
     "dev": "tsx watch src/server.ts",
     "build": "tsc",
-    "start": "node dist/server.js"
+    "start": "node dist/server.js",
+    "test": "npm run build && node --test test/*.test.cjs",
+    "bootstrap-admin": "node dist/scripts/bootstrapAdmin.js"
   },
   "repository": {
     "type": "git",

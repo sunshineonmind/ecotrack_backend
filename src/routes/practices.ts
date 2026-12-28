@@ -1,5 +1,9 @@
 import { Router } from "express";
 import { db } from "../config/database";
+import {actor} from "../auth/identity";
+import {AuthInputError,field} from "../auth/validation";
+import {transaction} from "../storage/repository";
+import type {RowDataPacket,ResultSetHeader} from "mysql2/promise";
 
 const router = Router();
 
@@ -107,15 +111,10 @@ router.post("/", async (req, res) => {
       wasteCode,
       wasteDescription,
       notes,
-      createdBy,
-    } = req.body;
-
-    if (!code || !title || !customer) {
-      res.status(400).json({
-        message: "Codice, titolo e cliente sono obbligatori",
-      });
-      return;
-    }
+    } = {code:field(req.body?.code,"Codice",50),title:field(req.body?.title,"Titolo",255),customer:field(req.body?.customer,"Cliente",255),
+      producer:field(req.body?.producer,"Produttore",255,false),transporter:field(req.body?.transporter,"Trasportatore",255,false),
+      disposalCompany:field(req.body?.disposalCompany,"Discarica",255,false),wasteCode:field(req.body?.wasteCode,"Codice rifiuto",100,false),
+      wasteDescription:field(req.body?.wasteDescription,"Descrizione rifiuto",500,false),notes:field(req.body?.notes,"Note",5000,false)};
 
     const [result] = await db.execute(
       `
@@ -145,8 +144,8 @@ router.post("/", async (req, res) => {
         wasteCode || null,
         wasteDescription || null,
         notes || null,
-        createdBy || null,
-        createdBy || null,
+        actor(res),
+        actor(res),
       ]
     );
 
@@ -162,6 +161,7 @@ router.post("/", async (req, res) => {
       status: "DRAFT",
     });
   } catch (error: any) {
+    if(error instanceof AuthInputError){res.status(400).json({message:error.message});return;}
     console.error("Error creating practice:", error);
 
     if (error?.code === "ER_DUP_ENTRY") {
@@ -192,15 +192,10 @@ router.put("/:id", async (req, res) => {
       wasteCode,
       wasteDescription,
       notes,
-      updatedBy,
-    } = req.body;
-
-    if (!code || !title || !customer) {
-      res.status(400).json({
-        message: "Codice, titolo e cliente sono obbligatori",
-      });
-      return;
-    }
+    } = {code:field(req.body?.code,"Codice",50),title:field(req.body?.title,"Titolo",255),customer:field(req.body?.customer,"Cliente",255),
+      producer:field(req.body?.producer,"Produttore",255,false),transporter:field(req.body?.transporter,"Trasportatore",255,false),
+      disposalCompany:field(req.body?.disposalCompany,"Discarica",255,false),wasteCode:field(req.body?.wasteCode,"Codice rifiuto",100,false),
+      wasteDescription:field(req.body?.wasteDescription,"Descrizione rifiuto",500,false),notes:field(req.body?.notes,"Note",5000,false)};
 
     const [result] = await db.execute(
       `
@@ -228,7 +223,7 @@ router.put("/:id", async (req, res) => {
         wasteCode || null,
         wasteDescription || null,
         notes || null,
-        updatedBy || null,
+        actor(res),
         id,
       ]
     );
@@ -248,6 +243,7 @@ router.put("/:id", async (req, res) => {
       message: "Pratica aggiornata correttamente",
     });
   } catch (error: any) {
+    if(error instanceof AuthInputError){res.status(400).json({message:error.message});return;}
     console.error("Error updating practice:", error);
 
     if (error?.code === "ER_DUP_ENTRY") {
@@ -267,7 +263,7 @@ router.put("/:id", async (req, res) => {
 router.patch("/:id/status", async (req, res) => {
   try {
     const { id } = req.params;
-    const { status, updatedBy } = req.body;
+    const { status } = req.body;
 
     if (!VALID_STATUSES.includes(status)) {
       res.status(400).json({
@@ -286,7 +282,7 @@ router.patch("/:id/status", async (req, res) => {
       `,
       [
         status,
-        updatedBy || null,
+        actor(res),
         id,
       ]
     );
@@ -321,17 +317,15 @@ router.delete("/:id", async (req, res) => {
   try {
     const { id } = req.params;
 
-    const [result] = await db.execute(
-      `
-      DELETE FROM practices
-      WHERE id = ?
-      `,
-      [id]
-    );
-
-    const deleteResult = result as {
-      affectedRows: number;
-    };
+    const deleteResult=await transaction(async conn=>{
+      const [p]=await conn.execute<RowDataPacket[]>("SELECT id FROM practices WHERE id=? FOR UPDATE",[id]);
+      if(!p.length)return {affectedRows:0};
+      const [maps]=await conn.execute<RowDataPacket[]>("SELECT id FROM maps WHERE practice_id=? LIMIT 1",[id]);
+      const [invoices]=await conn.execute<RowDataPacket[]>("SELECT id FROM invoice_records WHERE practice_id=? LIMIT 1",[id]);
+      if(maps.length||invoices.length)return null;
+      const [r]=await conn.execute<ResultSetHeader>("DELETE FROM practices WHERE id=?",[id]);return r;
+    });
+    if(!deleteResult){res.status(409).json({message:"La pratica ha mappe o fatture collegate: conserva lo storico."});return;}
 
     if (deleteResult.affectedRows === 0) {
       res.status(404).json({
