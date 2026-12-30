@@ -7,6 +7,7 @@ import practicesRouter from "./routes/practices";
 import storageRouter, { mapStorageRouter } from "./routes/storage";
 import authRouter from "./routes/auth";
 import usersRouter from "./routes/users";
+import registrationsRouter from "./routes/registrations";
 import {resourceRouter,invoiceRouter} from "./routes/business";
 import mapExtrasRouter,{catalogImages} from "./routes/mapExtras";
 import {authenticate,authorizeMethod,protectMutation} from "./auth/identity";
@@ -29,6 +30,7 @@ app.use(express.json({limit:"4mb"}));
 app.use("/api",protectMutation);
 app.use("/api/auth",authRouter);
 app.use("/api/users",authenticate,usersRouter);
+app.use("/api/registrations",registrationsRouter);
 app.use("/api/resources",authenticate,authorizeMethod,resourceRouter);
 app.use("/api/invoices",authenticate,authorizeMethod,invoiceRouter);
 

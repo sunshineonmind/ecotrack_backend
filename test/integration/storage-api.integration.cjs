@@ -32,6 +32,46 @@ test("storage API persists rules and stacks, audits existing violations, and rej
     const admin=await req("/auth/login","POST",{username:"ci-admin",password},false);
     assert.equal(admin.roleCode,"ADMIN"); assert.equal((await req("/auth/me")).username,"ci-admin");
     const adminCookie=cookie;
+    // Public registrations are pending requests, not app_users or login sessions.
+    const options=await req("/registrations/options","GET",undefined,false);
+    assert.deepEqual(options.map(x=>x.id),[112,113,114,115,116]);
+    const applicant={firstName:"CI",lastName:"Applicant",email:"pending@example.test",phone:"1234567",username:"ci-pending",password,roleId:114};
+    await req("/registrations","POST",{...applicant,roleId:111},false,400);
+    await req("/registrations","POST",{...applicant,phone:""},false,400);
+    await req("/registrations","POST",{...applicant,password:"short"},false,400);
+    await req("/registrations","POST",{...applicant,active:true,permissions:{read:true,write:true,update:true,delete:true}},false,202);
+    await req("/registrations","POST",applicant,false,409);
+    await req("/auth/login","POST",{username:applicant.username,password},false,401);
+    await req("/registrations/pending","GET",undefined,false,401);
+    const pending=await req("/registrations/pending");
+    assert.equal(pending.length,1);assert.equal(pending[0].roleId,114);
+    assert.equal(pending[0].username,applicant.username);
+    assert.ok(!Object.keys(pending[0]).some(k=>k.toLowerCase().includes("password")));
+    assert.ok(!(await req("/users")).some(u=>u.username===applicant.username),"Pending applicants must not appear in active user store");
+    await req("/registrations/"+pending[0].id+"/approve","POST",{},false,401);
+    await req("/registrations/"+pending[0].id,"DELETE",undefined,false,401);
+    await req("/registrations/"+pending[0].id+"/approve","POST",{roleId:111});
+    await req("/registrations/"+pending[0].id+"/approve","POST",{},true,404);
+    assert.equal((await req("/registrations/pending")).length,0);
+    const approved=await req("/auth/login","POST",{username:applicant.username,password},false);
+    assert.equal(approved.roleId,114);assert.deepEqual(approved.permissions,{read:false,write:false,update:false,delete:false});
+    const approvedCookie=cookie;cookie=adminCookie;
+    await req("/registrations/pending","GET",undefined,approvedCookie,403);
+    const denied={...applicant,email:"denied@example.test",username:"ci-denied",roleId:115};
+    await req("/registrations","POST",denied,false,202);
+    const deniedId=(await req("/registrations/pending"))[0].id;
+    await req("/registrations/"+deniedId+"/approve","POST",{},approvedCookie,403);
+    await req("/registrations/"+deniedId,"DELETE",undefined,approvedCookie,403);
+    await req("/registrations/"+deniedId,"DELETE");
+    await req("/auth/login","POST",{username:denied.username,password},false,401);
+    await req("/registrations/"+deniedId,"DELETE",undefined,true,404);
+    await req("/registrations","POST",denied,false,202); // Rejection frees the pending identifiers.
+    const retryId=(await req("/registrations/pending"))[0].id;
+    await req("/users","POST",{...denied,active:true},true,201); // Admin can create a regular user independently.
+    await req("/registrations/"+retryId+"/approve","POST",{},true,409);
+    await req("/registrations/"+retryId,"DELETE");
+    assert.ok((await req("/users")).some(u=>u.username===denied.username),"Rejecting a pending request must not delete existing accounts");
+    assert.equal((await req("/registrations/pending")).length,0);
     const actorFields={firstName:"CI",lastName:"Operator",email:"operator@example.test",phone:"000",username:"ci-operator",password,roleId:113,active:true};
     await req("/users","POST",actorFields,true,201);
     const op=await req("/auth/login","POST",{username:"ci-operator",password},false);
